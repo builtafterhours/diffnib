@@ -1,4 +1,7 @@
-use crate::{Provider, Settings};
+use crate::{
+    Provider, Settings,
+    auth::{self, ApiProvider},
+};
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
@@ -15,14 +18,6 @@ pub async fn generate(settings: &Settings, prompt: &str) -> Result<String> {
         Provider::Anthropic | Provider::Openai => api(settings, prompt).await,
         Provider::Cursor => cursor(settings, prompt).await,
     }
-}
-
-fn key(name: &str) -> Result<String> {
-    let value = std::env::var(name).with_context(|| format!("set {name} for this provider"))?;
-    if value.trim().is_empty() {
-        bail!("{name} is empty");
-    }
-    Ok(value)
 }
 
 fn client(duration: Duration) -> Result<Client> {
@@ -58,7 +53,7 @@ async fn api(settings: &Settings, prompt: &str) -> Result<String> {
             json_response(
                 client
                     .post("https://api.anthropic.com/v1/messages")
-                    .header("x-api-key", key("ANTHROPIC_API_KEY")?)
+                    .header("x-api-key", auth::key(ApiProvider::Anthropic)?)
                     .header("anthropic-version", "2023-06-01")
                     .json(&json!({"model": model, "max_tokens": 1024,
                 "messages": [{"role": "user", "content": prompt}]})),
@@ -69,7 +64,7 @@ async fn api(settings: &Settings, prompt: &str) -> Result<String> {
             json_response(
                 client
                     .post("https://api.openai.com/v1/responses")
-                    .bearer_auth(key("OPENAI_API_KEY")?)
+                    .bearer_auth(auth::key(ApiProvider::Openai)?)
                     .json(&json!({"model": model, "input": prompt, "store": false})),
             )
             .await?
@@ -247,7 +242,7 @@ fn id(value: &Value) -> Result<&str> {
 
 async fn cursor(settings: &Settings, prompt: &str) -> Result<String> {
     let client = client(settings.timeout)?;
-    let key = key("CURSOR_API_KEY")?;
+    let key = auth::key(ApiProvider::Cursor)?;
     let start = Instant::now();
     let mut body = json!({
         "name": "DiffNib commit message",

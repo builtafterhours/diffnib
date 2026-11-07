@@ -1,0 +1,194 @@
+use anyhow::{Context, Result, bail};
+use clap::{Subcommand, ValueEnum};
+use keyring::{Entry, Error};
+use std::{
+    env,
+    io::{self, Read},
+};
+
+const SERVICE: &str = "diffnib";
+const MAX_KEY_BYTES: usize = 16384;
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ApiProvider {
+    Anthropic,
+    Openai,
+    Cursor,
+}
+
+impl ApiProvider {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Cursor => "cursor",
+        }
+    }
+
+    fn variable(self) -> &'static str {
+        match self {
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+            Self::Openai => "OPENAI_API_KEY",
+            Self::Cursor => "CURSOR_API_KEY",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+pub enum AuthCommand {
+    /// Save an API key using a hidden terminal prompt (not a command argument).
+    Login {
+        #[arg(long, value_enum)]
+        provider: ApiProvider,
+        /// Read a single key from stdin instead of prompting (for secret managers).
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Show the effective credential source, never its value; does not contact the API.
+    Status {
+        #[arg(long, value_enum)]
+        provider: ApiProvider,
+    },
+    /// Remove the saved key; an environment override is not removed.
+    Logout {
+        #[arg(long, value_enum)]
+        provider: ApiProvider,
+    },
+}
+
+fn validate(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > MAX_KEY_BYTES
+        || !value.bytes().all(|c| c.is_ascii_graphic())
+    {
+        bail!(
+            "API key must be nonempty ASCII text without whitespace (at most {MAX_KEY_BYTES} bytes)"
+        );
+    }
+    Ok(())
+}
+
+fn environment(provider: ApiProvider) -> Result<Option<String>> {
+    match env::var(provider.variable()) {
+        Ok(value) => {
+            validate(&value).with_context(|| {
+                format!(
+                    "invalid {}; unset it to use a saved credential",
+                    provider.variable()
+                )
+            })?;
+            Ok(Some(value))
+        }
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(_) => bail!("{} must contain valid ASCII text", provider.variable()),
+    }
+}
+
+fn entry(provider: ApiProvider) -> Result<Entry> {
+    // Unsupported targets must not silently use keyring's in-memory mock backend.
+    if !cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    )) {
+        bail!(
+            "OS credential storage is unsupported on this platform; use {}",
+            provider.variable()
+        );
+    }
+    Entry::new(SERVICE, provider.name())
+        .map_err(|_| anyhow::anyhow!("cannot initialize OS credential storage"))
+}
+
+fn stored(provider: ApiProvider) -> Result<Option<String>> {
+    match entry(provider)?.get_password() {
+        Ok(value) => {
+            validate(&value)
+                .context("saved API key is invalid; save it again with diffnib auth login")?;
+            Ok(Some(value))
+        }
+        Err(Error::NoEntry) => Ok(None),
+        // Some backend errors contain secret bytes: never format or chain them into logs.
+        Err(_) => bail!(
+            "cannot read OS credential storage; unlock it or set {}",
+            provider.variable()
+        ),
+    }
+}
+
+pub fn key(provider: ApiProvider) -> Result<String> {
+    if let Some(value) = environment(provider)? {
+        return Ok(value);
+    }
+    stored(provider)?.with_context(|| {
+        format!(
+            "no API key available; run `diffnib auth login --provider {}` or set {}",
+            provider.name(),
+            provider.variable()
+        )
+    })
+}
+
+pub fn run(command: AuthCommand) -> Result<()> {
+    match command {
+        AuthCommand::Login { provider, stdin } => {
+            let value = if stdin {
+                let mut value = String::new();
+                io::stdin()
+                    .take((MAX_KEY_BYTES + 3) as u64)
+                    .read_to_string(&mut value)
+                    .map_err(|_| anyhow::anyhow!("cannot read API key from stdin"))?;
+                // Permit one trailing LF or CRLF from a secret manager, not multiple lines.
+                value
+                    .strip_suffix("\r\n")
+                    .or_else(|| value.strip_suffix('\n'))
+                    .unwrap_or(&value)
+                    .to_owned()
+            } else {
+                rpassword::prompt_password(format!("{} API key (hidden): ", provider.name()))
+                    .context("cannot read hidden input; run in a terminal or use --stdin")?
+            };
+            validate(&value)?;
+            entry(provider)?.set_password(&value).map_err(|_| {
+                anyhow::anyhow!("cannot save API key; unlock or configure your OS credential store")
+            })?;
+            eprintln!(
+                "diffnib: saved {} API key in OS credential storage",
+                provider.name()
+            );
+            if env::var_os(provider.variable()).is_some() {
+                eprintln!(
+                    "diffnib: {} is still set and overrides the saved key",
+                    provider.variable()
+                );
+            }
+        }
+        AuthCommand::Status { provider } => {
+            let source = if environment(provider)?.is_some() {
+                "environment override"
+            } else if stored(provider)?.is_some() {
+                "OS credential store"
+            } else {
+                "not configured"
+            };
+            println!("{}: {source} (API access not verified)", provider.name());
+        }
+        AuthCommand::Logout { provider } => {
+            match entry(provider)?.delete_credential() {
+                Ok(()) | Err(Error::NoEntry) => (),
+                Err(_) => bail!("cannot remove API key from OS credential storage"),
+            }
+            eprintln!("diffnib: removed saved {} API key", provider.name());
+            if env::var_os(provider.variable()).is_some() {
+                eprintln!(
+                    "diffnib: {} is still set; unset it to stop using that key",
+                    provider.variable()
+                );
+            }
+        }
+    }
+    Ok(())
+}

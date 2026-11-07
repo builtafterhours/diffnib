@@ -1,3 +1,4 @@
+mod auth;
 mod git;
 mod hook;
 mod provider;
@@ -37,6 +38,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Store, inspect, or remove API credentials in the OS credential store.
+    Auth {
+        #[command(subcommand)]
+        command: auth::AuthCommand,
+    },
     /// Print a message for the staged changes without committing anything.
     Generate {
         #[arg(long, value_enum)]
@@ -139,6 +145,7 @@ async fn main() -> std::process::ExitCode {
 
 async fn run(command: Command) -> Result<()> {
     match command {
+        Command::Auth { command } => auth::run(command)?,
         Command::Generate { provider, model } => {
             print!("{}", generate(&Settings::load(provider, model)?).await?);
         }

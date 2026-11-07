@@ -1,5 +1,7 @@
 use anyhow::{Context, Result, bail};
-use std::{path::PathBuf, process::Command};
+use std::{collections::HashMap, path::PathBuf, process::Command, sync::OnceLock};
+
+static CONFIG: OnceLock<std::result::Result<HashMap<String, String>, String>> = OnceLock::new();
 
 pub fn output(args: &[&str]) -> Result<String> {
     let output = Command::new("git")
@@ -17,18 +19,38 @@ pub fn output(args: &[&str]) -> Result<String> {
 }
 
 pub fn config(key: &str) -> Result<Option<String>> {
+    let values = CONFIG
+        .get_or_init(|| load_config().map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(|message| anyhow::anyhow!("{message}"))?;
+    Ok(values.get(&key.to_ascii_lowercase()).cloned())
+}
+
+fn load_config() -> Result<HashMap<String, String>> {
+    // Let Git resolve scopes/includes/command overrides, then reuse one snapshot.
     let result = Command::new("git")
-        .args(["config", "--get", key])
+        .args([
+            "config",
+            "--null",
+            "--get-regexp",
+            "^(diffnib\\.|core\\.(commentchar|commentstring)$)",
+        ])
         .output()?;
     if result.status.code() == Some(1) {
-        return Ok(None);
+        return Ok(HashMap::new());
     }
     if !result.status.success() {
-        bail!("cannot read Git config {key}");
+        bail!("cannot read DiffNib Git configuration");
     }
-    Ok(Some(
-        String::from_utf8(result.stdout)?.trim_end().to_owned(),
-    ))
+    let output = String::from_utf8(result.stdout).context("Git config is not UTF-8")?;
+    let mut values = HashMap::new();
+    for record in output.split_terminator('\0') {
+        // NUL separates records; only the first newline separates key from value.
+        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+        // Last occurrence wins, matching `git config --get` for scalar values.
+        values.insert(key.to_ascii_lowercase(), value.trim_end().to_owned());
+    }
+    Ok(values)
 }
 
 pub fn path(name: &str) -> Result<PathBuf> {
@@ -37,9 +59,14 @@ pub fn path(name: &str) -> Result<PathBuf> {
     ))
 }
 
-pub fn staged_diff(limit: usize) -> Result<String> {
+pub struct StagedDiff {
+    pub text: String,
+    pub truncated: bool,
+}
+
+fn patch(exclude_generated: bool) -> Result<String> {
     // Disable external diff programs and text conversion drivers from repository config.
-    let diff = output(&[
+    let mut args = vec![
         "diff",
         "--cached",
         "--no-ext-diff",
@@ -48,17 +75,106 @@ pub fn staged_diff(limit: usize) -> Result<String> {
         "--no-renames",
         "--unified=3",
         "--",
-    ])?;
+    ];
+    if exclude_generated {
+        args.extend([
+            ":(top)",
+            ":(top,exclude,glob)**/Cargo.lock",
+            ":(top,exclude,glob)**/package-lock.json",
+            ":(top,exclude,glob)**/pnpm-lock.yaml",
+            ":(top,exclude,glob)**/yarn.lock",
+            ":(top,exclude,glob)**/bun.lock",
+            ":(top,exclude,glob)**/bun.lockb",
+            ":(top,exclude,glob)**/uv.lock",
+            ":(top,exclude,glob)**/poetry.lock",
+            ":(top,exclude,glob)**/Gemfile.lock",
+            ":(top,exclude,glob)**/composer.lock",
+            ":(top,exclude,glob)**/go.sum",
+            ":(top,exclude,glob)**/*.min.js",
+            ":(top,exclude,glob)**/*.min.css",
+            ":(top,exclude,glob)**/*.js.map",
+            ":(top,exclude,glob)**/*.css.map",
+        ]);
+    }
+    output(&args)
+}
+
+// Keep whole lines and UTF-8 characters; never send a broken hunk line or filename.
+fn prefix(text: &str, budget: usize) -> &str {
+    if text.len() <= budget {
+        return text;
+    }
+    let mut end = budget.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..text[..end].rfind('\n').map_or(0, |i| i + 1)]
+}
+
+pub fn staged_diff(limit: usize) -> Result<StagedDiff> {
+    let diff = patch(false)?;
     if diff.trim().is_empty() {
         bail!("no staged changes");
     }
-    if diff.len() > limit {
+    if diff.len() <= limit {
+        return Ok(StagedDiff {
+            text: diff,
+            truncated: false,
+        });
+    }
+    let summary = output(&[
+        "diff",
+        "--cached",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--numstat",
+        "--",
+    ])?;
+    let summary = format!("Changed files (added/deleted line counts):\n{summary}");
+    let mut text = prefix(&summary, limit / 3).to_owned();
+    let mut has_context = text.lines().count() > 1;
+    text.push_str(prefix(
+        "\nPatch excerpts (lockfiles/minified assets omitted):\n",
+        limit - text.len(),
+    ));
+    let patches = patch(true)?;
+    let starts: Vec<usize> = patches
+        .match_indices("diff --git ")
+        .filter(|(i, _)| *i == 0 || patches.as_bytes()[i - 1] == b'\n')
+        .map(|(i, _)| i)
+        .chain(std::iter::once(patches.len()))
+        .collect();
+    let count = starts.len() - 1;
+    for (i, range) in starts.windows(2).enumerate() {
+        let patch = &patches[range[0]..range[1]];
+        let budget = (limit - text.len()) / (count - i);
+        const OMITTED: &str = "[remaining patch lines omitted]\n";
+        if patch.len() <= budget {
+            text.push_str(patch);
+            has_context = true;
+        } else if budget >= OMITTED.len() {
+            let excerpt = prefix(patch, budget - OMITTED.len());
+            has_context |= !excerpt.is_empty();
+            text.push_str(excerpt);
+            text.push_str(OMITTED);
+        }
+    }
+    if !has_context {
         bail!(
-            "staged diff is {} bytes (limit {limit}); stage a smaller commit or raise diffnib.maxDiffBytes",
-            diff.len()
+            "diffnib.maxDiffBytes is too small to include staged change context; raise the budget"
         );
     }
-    Ok(diff)
+    eprintln!(
+        "diffnib: large staged diff ({} bytes); using {} bytes of abbreviated context",
+        diff.len(),
+        text.len()
+    );
+    Ok(StagedDiff {
+        text,
+        truncated: true,
+    })
 }
 
 pub fn branch() -> Result<Option<String>> {
