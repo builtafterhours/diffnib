@@ -1,0 +1,434 @@
+# DiffNib
+
+A small Rust CLI and Git `prepare-commit-msg` hook that writes commit messages
+from the index, not unstaged changes. Nothing is staged or committed by DiffNib.
+The generated message opens in your normal Git editor for review.
+Recent commit messages provide style context; a branch ticket and explicit Git
+configuration can override the inferred format.
+
+## Install
+
+Requires Rust/Cargo (edition 2024), Git, and a POSIX shell for the hook
+(macOS, Linux, or Git Bash on Windows).
+
+```sh
+cargo install --path /path/to/diffnib --locked
+cd /path/to/your/repo
+diffnib install --provider claude-code
+git add src/main.rs
+git commit
+```
+
+The hook records the installed executable's absolute path. Re-run `diffnib install`
+if you move or reinstall the executable to a different location. Installation
+respects `core.hooksPath`, including shared directories: the script can be shared,
+but provider settings are written to the current repository's local Git config.
+Existing unrelated hooks and symlinks are never overwritten. Integrate manually
+with an existing hook by calling `diffnib hook "$@"` from it.
+
+### Global Command, Per-Repository Hooks
+
+`cargo install` installs the command once, normally into `~/.cargo/bin`. Ensure
+that directory is on your `PATH`. This alone does **not** activate hooks anywhere.
+Run `diffnib install` inside each repository you want to opt in. This is the
+recommended approach when repositories have different privacy requirements or
+already use hook managers.
+
+### One Shared Hook For All Repositories
+
+This enables the hook for existing and future repositories that do not override
+`core.hooksPath` locally. It opts those repositories into sending staged patches
+to your configured provider on ordinary commits.
+
+First inspect any existing hook-directory settings:
+
+```sh
+git config --show-origin --get-all core.hooksPath
+```
+
+No output means there is no configured override. Record any existing global value
+before proceeding. A shared hooks directory replaces normal per-repository
+`.git/hooks` lookup for **all hooks**, not just DiffNib's hook. Existing hooks and
+hook managers are not automatically chained. Do not replace their configuration
+without arranging to preserve their behavior.
+
+After installing the command globally, choose global defaults and a shared path:
+
+```sh
+git config --global diffnib.provider claude-code
+git config --global diffnib.model sonnet
+git config --global core.hooksPath "$HOME/.config/diffnib/hooks"
+
+# Run once from an existing non-bare repository, without provider/model flags.
+cd /path/to/any/repo
+diffnib install
+```
+
+`diffnib install` creates the directory and shared hook. Without flags, it does
+not write local provider/model settings, so global defaults can apply. Existing
+local DiffNib settings still override global settings. Repositories with a local
+`core.hooksPath` continue to use their own hook directory.
+
+To opt one repository out while retaining its normal local hooks:
+
+```sh
+cd /path/to/repo
+git config --local core.hooksPath .git/hooks
+```
+
+This assumes that repository uses the standard `.git/hooks` location, not a
+linked worktree or a hook manager. Restore its previous local path if different.
+For a single commit, use `DIFFNIB_SKIP=1 git commit` instead.
+
+To undo the shared setup, run `diffnib uninstall` from a repository currently
+using the shared directory **before** changing `core.hooksPath`. This removes
+DiffNib's shared hook for everyone using it. Then restore the previous global
+path, or unset it if there was none:
+
+```sh
+diffnib uninstall
+git config --global --unset-all core.hooksPath
+# If you had a previous global value, restore it instead:
+# git config --global core.hooksPath '/previous/hook/directory'
+```
+
+`--unset-all` exits nonzero when the setting is already absent. Global DiffNib
+defaults remain unless you explicitly remove them. Do not run `diffnib uninstall`
+to opt out just one repository when it uses the shared path.
+
+## Providers
+
+| Provider | Authentication | Model |
+| --- | --- | --- |
+| `claude-code` (default) | Existing `claude` CLI login | CLI default, or `--model` |
+| `anthropic` | `ANTHROPIC_API_KEY` | Required |
+| `codex` | Existing `codex` CLI login | CLI default, or `--model` |
+| `openai` | `OPENAI_API_KEY` | Required |
+| `cursor` | `CURSOR_API_KEY` | Cursor account default, or `--model` |
+
+Use a current Claude Code CLI supporting `--safe-mode` and a current Codex CLI
+supporting `--ignore-user-config` and `--ignore-rules`. Authenticate each CLI
+before using the hook. The CLI providers use their own login mechanism; DiffNib
+does not extract or reuse their OAuth tokens for API requests.
+
+### Claude Code
+
+Authenticate using `claude auth login`, then select `claude-code` (not
+`anthropic`, which uses an API key and separate API access).
+
+```sh
+# Save provider and model for the current repository and install its hook.
+diffnib install --provider claude-code --model sonnet
+
+# Change a saved model without reinstalling the hook.
+git config --local diffnib.model haiku
+git config --local diffnib.model opus
+
+# Preview with a one-off model override; does not change saved settings.
+diffnib generate --provider claude-code --model sonnet
+
+# Or set defaults for every repository without a local override.
+git config --global diffnib.provider claude-code
+git config --global diffnib.model sonnet
+```
+
+`sonnet`, `haiku`, and `opus` are Claude Code model aliases, not pinned versions.
+You can instead pass a full model ID supported by your account to pin a version.
+See [Claude Code model configuration](https://code.claude.com/docs/en/model-config).
+DiffNib passes this value as `claude --model`. It runs Claude Code in safe mode,
+so do not rely on your normal project/user customizations for model selection;
+set `diffnib.model` explicitly. With no saved model, DiffNib omits `--model` and
+Claude Code resolves its own default under that invocation's environment/policy.
+
+### Codex CLI
+
+Authenticate using `codex login`, then select `codex` (not `openai`, which uses
+`OPENAI_API_KEY` directly). Replace `YOUR_CODEX_MODEL_ID` below with an exact
+model ID supported by your Codex account and installed CLI. Consult the
+[official OpenAI documentation](https://developers.openai.com/codex/models)
+for model availability; a Claude alias such as `sonnet` is not a Codex model ID.
+
+```sh
+# Save provider and model for the current repository and install its hook.
+diffnib install --provider codex --model YOUR_CODEX_MODEL_ID
+
+# Change the model later without reinstalling.
+git config --local diffnib.model YOUR_CODEX_MODEL_ID
+
+# Preview a specific provider/model without changing saved settings.
+diffnib generate --provider codex --model YOUR_CODEX_MODEL_ID
+
+# Or choose machine-wide defaults for repositories without local overrides.
+git config --global diffnib.provider codex
+git config --global diffnib.model YOUR_CODEX_MODEL_ID
+```
+
+DiffNib forwards the model to `codex exec --model`. It deliberately uses
+`--ignore-user-config` and `--ignore-rules`: your usual model setting in
+`~/.codex/config.toml` is **not** used by this integration. Set the model through
+DiffNib's Git configuration or `generate --model`, not through that file.
+Without a saved model, the installed CLI chooses its default with user config
+ignored. Stored CLI authentication is still used.
+
+### API Providers And Cursor
+
+The CLI integrations above are separate from the API integrations below. API
+model IDs and account access need not match what a CLI subscription provides.
+Replace the uppercase model placeholders with IDs supported by that provider.
+
+```sh
+# Preview without installing a hook or changing a commit message.
+diffnib generate --provider claude-code
+diffnib generate --provider codex
+
+# Use an exact model ID available to your API account.
+export ANTHROPIC_API_KEY='...'
+diffnib install --provider anthropic --model YOUR_CLAUDE_MODEL_ID
+
+export OPENAI_API_KEY='...'
+diffnib install --provider openai --model YOUR_OPENAI_MODEL_ID
+
+export CURSOR_API_KEY='...'
+git config --local --unset-all diffnib.model  # If a different provider's model was saved.
+diffnib install --provider cursor
+
+# Or explicitly choose a Cursor Cloud Agents model.
+diffnib install --provider cursor --model YOUR_CURSOR_MODEL_ID
+```
+
+For Anthropic, use a full Messages API model ID, not a Claude Code alias. For
+OpenAI, use a Responses API model ID. For Cursor, use an ID returned by
+`GET https://api.cursor.com/v1/models`; omitting a model uses its account default.
+To make any of these defaults global, set both `diffnib.provider` and
+`diffnib.model` using `git config --global` instead of `install` flags. The API
+key must be available in the environment of the process running Git, including
+GUI Git clients; exporting it only in a terminal does not configure other apps.
+
+`install --provider` and `--model` save local Git settings. `generate` flags only
+override the current invocation. A saved model is retained when changing provider;
+set a compatible model or unset it. API keys are read from environment variables,
+never stored in Git config. Do not commit credentials.
+
+OpenAI uses the Responses API with `store: false`; Anthropic uses the Messages API.
+Cursor uses the public-beta Cloud Agents API v1: it creates a **no-repository**
+agent, sends the staged patch as its prompt, polls the run result, and archives
+the agent. On failure/timeout, it attempts cancellation first. This requires
+Cloud Agents access and can incur cloud-agent charges and startup latency; it
+is not an OpenAI-compatible Cursor chat endpoint. Creation-time network failures
+can leave an agent with an unknown ID: check your Cursor dashboard. Remote
+agents and prompts remain subject to Cursor's retention policy after archival.
+
+## Configuration
+
+DiffNib uses Git configuration, not a separate config file. For each key, the
+effective order is: `generate` flags (provider/model only), Git's effective config
+(normally local settings override global settings), then DiffNib's defaults.
+`git -c diffnib.KEY=VALUE commit` can override a setting for that Git invocation.
+`--local` commands run inside the target repository; `--global` commands affect
+your user defaults.
+
+| Key | Default | Accepted value |
+| --- | --- | --- |
+| `diffnib.provider` | `claude-code` | `claude-code`, `anthropic`, `codex`, `openai`, `cursor` |
+| `diffnib.model` | Unset | One model alias/ID appropriate for the selected provider |
+| `diffnib.timeoutSeconds` | `120` | Integer from `1` to `3600` |
+| `diffnib.maxDiffBytes` | `100000` | Positive integer; oversized patches are rejected |
+| `diffnib.recentCommits` | `10` | `0` to `50` non-merge commit messages; `0` disables history |
+| `diffnib.style` | `auto` | `auto`, `conventional`, or `plain` |
+| `diffnib.maxSubjectLength` | `72` | `1` to `1000` characters, including ticket formatting |
+| `diffnib.body` | `auto` | `auto` (optional body) or `none` (subject only) |
+| `diffnib.rules` | Unset | Additional prose instructions, at most 8000 bytes |
+| `diffnib.ticketPattern` | `[A-Z][A-Z0-9]*-[0-9]+` | Rust regex whose entire match is a ticket ID |
+| `diffnib.ticket` | Unset | Explicit ticket override; must fully match the ticket pattern |
+| `diffnib.ticketRequired` | `false` | `true` or `false` |
+| `diffnib.ticketFormat` | `{ticket}: {subject}` | One-line format with each placeholder exactly once |
+
+There is currently **one shared model setting**, not separate per-provider model
+profiles. When changing providers, change the model at the same scope too.
+A one-off `--provider` alone still uses any saved `diffnib.model`.
+
+```sh
+# Inspect effective settings and where each value comes from.
+git config --show-origin --get-regexp '^diffnib\.'
+
+# Remove a local override so a global default can apply.
+git config --local --unset-all diffnib.provider
+git config --local --unset-all diffnib.model
+
+# To use a CLI/Cursor default model, remove model settings at BOTH scopes.
+git config --local --unset-all diffnib.model
+git config --global --unset-all diffnib.model
+```
+
+An unset command exits nonzero if that scope has no matching setting. Removing
+only the local model does not hide a global model. If system, worktree, included,
+or command-scoped config also defines a value, inspect its origin before changing
+it. An empty model string is invalid, not a way to disable an inherited model.
+Anthropic and OpenAI API providers require an explicit model.
+
+```sh
+git config --local diffnib.provider codex
+git config --local diffnib.model YOUR_CODEX_MODEL_ID
+git config --local diffnib.timeoutSeconds 120
+git config --local diffnib.maxDiffBytes 100000
+
+DIFFNIB_SKIP=1 git commit  # Bypass once; --no-verify does not bypass this Git hook.
+diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
+```
+
+- Only empty/comment-only buffers with no Git message source are populated.
+  Explicit `-m`/`-F` messages, templates, merge/squash messages, reused messages,
+  amend and rebase messages are preserved, with no provider call.
+- Initial commits, deletions, and binary-file summaries work through Git's own
+  cached diff. External diff helpers and text conversion drivers are disabled.
+  Oversized diffs fail rather than silently omit changes.
+- Generation failures leave the original message unchanged and allow the normal
+  editor workflow. `generate` exits nonzero on failure. The hook has a 120-second
+  provider timeout by default; Cursor cleanup may take up to 20 seconds more.
+- Generated text is checked for empty/invalid results but is not guaranteed
+  correct or conformant with your commit policy. Review before saving.
+
+## Commit Style And Tickets
+
+### Recent Commit Style
+
+By default, DiffNib sends the last 10 non-merge commit messages reachable from
+`HEAD` as style examples, most recent first. It asks the model to follow their
+capitalization, prefixes, scopes, and body conventions, without copying their
+facts. Each example is capped at 2000 characters. A new repository with no commits
+falls back to an imperative subject and optional body. Detached HEAD still gets
+history context, but has no branch name from which to detect a ticket.
+
+```sh
+git config --local diffnib.recentCommits 20
+# Disable history context entirely:
+git config --local diffnib.recentCommits 0
+```
+
+Examples and staged changes are marked as untrusted data, not instructions.
+Recognized ticket IDs in history examples are replaced with `[ticket]` so an old
+ticket cannot be mistaken for the current one. Style matching is model-inferred,
+not a guarantee that every convention in history will be reproduced exactly.
+
+### Branch Tickets
+
+The default pattern detects uppercase IDs such as `ABC-123` in branch names like
+`feature/ABC-123-retry-client`. DiffNib adds that exact ID itself, producing a
+subject such as `ABC-123: Add retries for transient failures`. It never asks the
+model to choose the ticket and never takes it from commit history or the diff.
+With no detected ticket, no prefix is added unless a ticket is required.
+
+```sh
+# Reject generation when neither the branch nor an explicit override has a ticket.
+git config --local diffnib.ticketRequired true
+
+# Explicit override, useful on detached HEAD or branches containing multiple IDs.
+git config --local diffnib.ticket ABC-123
+
+# Return to branch detection (also check for an inherited global override).
+git config --local --unset-all diffnib.ticket
+
+# Place the ticket at the end instead of the default prefix.
+git config --local diffnib.ticketFormat '{subject} [{ticket}]'
+
+# Example alternative: GitHub-style issue numbers in branches such as fix/#123.
+git config --local diffnib.ticketPattern '#[0-9]+'
+```
+
+The pattern uses [Rust regex syntax](https://docs.rs/regex/latest/regex/#syntax);
+the **whole match**, not a capture group, is the ID. Use a narrow pattern matching
+your tracker. Matches must be nonempty, at most 128 bytes, and contain no whitespace,
+control characters, or braces. Duplicate occurrences of one ID are deduplicated;
+multiple distinct IDs cause generation to fail unless `diffnib.ticket` selects one
+explicitly. Invalid regexes and missing required tickets fail before a model call.
+When using a custom pattern, update or remove any old explicit ticket override too.
+
+The model is instructed to omit all ticket IDs. Generated text containing matches
+of the configured pattern, the standard uppercase ticket pattern, or `#123`-style
+issue references is
+rejected rather than accepted or silently rewritten. Only the branch-derived or
+explicitly configured ID is inserted, using the configured format. Literal format
+text cannot supply another recognized ticket. Formats are ignored when no ticket
+exists; the total subject-length limit includes the inserted ticket and punctuation.
+Generated `[ticket]` and `{ticket}` placeholders are rejected too.
+Avoid formats starting with Git's comment marker: for `#123` issue IDs, use
+`{subject} [{ticket}]` rather than a leading `#`. Comment-like subjects are rejected.
+Unusual identifier formats need an appropriate ticket pattern to be recognized.
+
+### Explicit Repository Rules
+
+Explicit settings override inferred history style. For example, even if recent
+commits use plain subjects, this configuration requests Conventional Commits,
+one-line messages, and a ticket suffix:
+
+```sh
+git config --local diffnib.style conventional
+git config --local diffnib.body none
+git config --local diffnib.maxSubjectLength 80
+git config --local diffnib.ticketRequired true
+git config --local diffnib.ticketFormat '{subject} [{ticket}]'
+git config --local diffnib.rules 'Use lowercase descriptions. Use the package name as scope when clear. Do not claim tests passed.'
+```
+
+With ticket `ABC-123`, an accepted message could be:
+
+```text
+fix(client): retry transient failures [ABC-123]
+```
+
+`style=conventional` validates `type(optional-scope)!: description` before ticket
+formatting; the scope and breaking-change marker are optional, and custom lowercase
+types are allowed. `style=plain` rejects that prefix syntax. `style=auto` lets the
+model infer style. The subject-length limit and `body=none` are checked locally.
+Structured style/body/length settings take priority over conflicting prose rules;
+prose rules take priority over historical examples. Ticket rules and the ban on
+inventing facts always apply. Additional prose rules are prompting guidance, not
+arbitrary machine-validated constraints: use structured settings where available.
+
+All settings support `--global` defaults with `--local` repository overrides.
+An explicit ticket normally belongs in local or command-scoped configuration,
+not global config, to avoid reusing it in unrelated repositories. For one commit:
+
+```sh
+git -c diffnib.ticket=ABC-123 commit
+```
+
+Violations fail generation: `generate` returns nonzero, while the hook preserves
+the original editor buffer and allows you to write the message yourself. DiffNib
+does not validate hand-written messages or block commits. Use a separate
+`commit-msg` validator or CI check for mandatory ticket and commit-policy enforcement.
+
+## Privacy And Execution
+
+Installing the hook opts this repository into sending **staged filenames and
+patch contents**, recent commit message examples, and configured prose rules to
+the selected provider on ordinary `git commit`. Recent messages can contain private
+information even after recognized tickets are masked; set `diffnib.recentCommits=0`
+to omit them. The branch name and selected ticket are not added to the provider
+prompt, although ticket IDs already present in the patch are still sent as patch
+data. Staged secrets are not redacted. There is no automatic provider fallback and no paid request is
+made by installation itself. The patch limit is not a secret scanner.
+
+CLI providers run from an empty temporary directory, receive the prompt over
+stdin, and do not load repository instructions. Claude Code has tools and MCP
+disabled and runs in safe mode. Codex uses its read-only sandbox, ignoring user
+configuration and rules. It is still an agent with read-capable tools, not a
+filesystem-isolated text API. Use the API providers if you require a strict
+text-only request with no local tool execution. Provider command stderr and HTTP
+error bodies are deliberately not printed because they may contain private data.
+
+## Development
+
+```sh
+cargo check --locked
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked
+```
+
+Provider contracts:
+[Claude Code CLI](https://code.claude.com/docs/en/cli-reference),
+[Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create),
+[Codex CLI](https://developers.openai.com/codex/cli/reference),
+[OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create),
+[Cursor Cloud Agents](https://cursor.com/docs/cloud-agent/api/endpoints).
