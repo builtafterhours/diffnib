@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 730 256" role="img" aria-label="DiffNib">
+  <title>DiffNib</title>
+  <defs>
+    <linearGradient id="dn-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#34d399"/>
+      <stop offset=".5" stop-color="#14b8a6"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="dn-shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".18"/>
+      <stop offset=".5" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="dn-nib"><path d="M78 50 H178 Q188 50 188 60 V112 Q188 120 184 126 L134 206 Q128 216 122 206 L72 126 Q68 120 68 112 V60 Q68 50 78 50 Z"/></clipPath>
+    <mask id="dn-cut">
+      <rect width="256" height="256" fill="#fff"/>
+      <rect x="124" y="120" width="8" height="110" fill="#000"/>
+      <circle cx="128" cy="118" r="13" fill="#000"/>
+    </mask>
+    <linearGradient id="dn-text" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#10b981"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="60" fill="url(#dn-bg)"/>
+  <rect width="256" height="256" rx="60" fill="url(#dn-shine)"/>
+  <!-- nib: solid half = new, faded half = old -->
+  <g transform="rotate(45 128 128) translate(0 4)" clip-path="url(#dn-nib)" mask="url(#dn-cut)">
+    <rect width="128" height="256" fill="#fff"/>
+    <rect x="128" width="128" height="256" fill="#fff" fill-opacity=".55"/>
+  </g>
+  <text x="300" y="170" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="136" font-weight="700" letter-spacing="-3"><tspan fill="#0f172a">Diff</tspan><tspan fill="url(#dn-text)">Nib</tspan></text>
+</svg>

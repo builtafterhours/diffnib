@@ -1,4 +1,20 @@
-# DiffNib
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-wordmark-dark.svg">
+    <img src="assets/logo-wordmark-light.svg" alt="DiffNib" width="360">
+  </picture>
+</h1>
+
+<p align="center">
+  <strong>Commit messages written from what you actually staged.</strong>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#providers">Providers</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#privacy-and-execution">Privacy</a>
+</p>
 
 A small Rust CLI and Git `prepare-commit-msg` hook that writes commit messages
 from the index, not unstaged changes. Nothing is staged or committed by DiffNib.
