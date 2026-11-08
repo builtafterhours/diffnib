@@ -1,3 +1,4 @@
+use crate::Provider;
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use keyring::{Entry, Error};
@@ -16,13 +17,20 @@ pub enum ApiProvider {
     Cursor,
 }
 
-impl ApiProvider {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Anthropic => "anthropic",
-            Self::Openai => "openai",
-            Self::Cursor => "cursor",
+impl From<ApiProvider> for Provider {
+    fn from(provider: ApiProvider) -> Self {
+        match provider {
+            ApiProvider::Anthropic => Self::Anthropic,
+            ApiProvider::Openai => Self::Openai,
+            ApiProvider::Cursor => Self::Cursor,
         }
+    }
+}
+
+impl ApiProvider {
+    /// Also the keyring account name, so it must stay stable.
+    fn name(self) -> &'static str {
+        Provider::from(self).name()
     }
 
     fn variable(self) -> &'static str {

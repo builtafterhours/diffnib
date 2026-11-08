@@ -1,3 +1,6 @@
+//! Provider adapters. Each adapter turns a prompt into message text; shared
+//! helpers below handle the transports (HTTPS JSON APIs and local CLIs).
+
 use crate::{
     Provider, Settings,
     auth::{self, ApiProvider},
@@ -14,199 +17,105 @@ use tokio::{
 
 pub async fn generate(settings: &Settings, prompt: &str) -> Result<String> {
     match settings.provider {
-        Provider::ClaudeCode | Provider::Codex => cli(settings, prompt).await,
-        Provider::Anthropic | Provider::Openai => api(settings, prompt).await,
+        Provider::ClaudeCode => claude_code(settings, prompt).await,
+        Provider::Codex => codex(settings, prompt).await,
+        Provider::Anthropic => anthropic(settings, prompt).await,
+        Provider::Openai => openai(settings, prompt).await,
         Provider::Cursor => cursor(settings, prompt).await,
     }
 }
 
-fn client(duration: Duration) -> Result<Client> {
-    Ok(Client::builder()
-        .timeout(duration)
-        .connect_timeout(Duration::from_secs(10).min(duration))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?)
-}
+// --- Adapters -------------------------------------------------------------
 
-async fn json_response(request: reqwest::RequestBuilder) -> Result<Value> {
-    let response = request.send().await.context("provider request failed")?;
-    let status = response.status();
-    if !status.is_success() {
-        // Error bodies can echo prompts and credentials; never include them in hook logs.
-        bail!(
-            "provider returned HTTP {status}; check credentials, model, quota and account access"
-        );
-    }
-    response
-        .json()
-        .await
-        .context("provider returned invalid JSON")
-}
-
-async fn api(settings: &Settings, prompt: &str) -> Result<String> {
-    let model = settings.model.as_deref().context(
-        "API providers require a model: use --model or git config --local diffnib.model MODEL",
-    )?;
-    let client = client(settings.timeout)?;
-    let response = match settings.provider {
-        Provider::Anthropic => {
-            json_response(
-                client
-                    .post("https://api.anthropic.com/v1/messages")
-                    .header("x-api-key", auth::key(ApiProvider::Anthropic)?)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&json!({"model": model, "max_tokens": 1024,
+async fn anthropic(settings: &Settings, prompt: &str) -> Result<String> {
+    let model = required_model(settings)?;
+    let response = json_response(
+        client(settings.timeout)?
+            .post("https://api.anthropic.com/v1/messages")
+            .header("x-api-key", auth::key(ApiProvider::Anthropic)?)
+            .header("anthropic-version", "2023-06-01")
+            .json(&json!({"model": model, "max_tokens": 1024,
                 "messages": [{"role": "user", "content": prompt}]})),
-            )
-            .await?
-        }
-        Provider::Openai => {
-            json_response(
-                client
-                    .post("https://api.openai.com/v1/responses")
-                    .bearer_auth(auth::key(ApiProvider::Openai)?)
-                    .json(&json!({"model": model, "input": prompt, "store": false})),
-            )
-            .await?
-        }
-        _ => unreachable!(),
-    };
-    match settings.provider {
-        Provider::Anthropic => {
-            if response["stop_reason"] != "end_turn" {
-                bail!("Anthropic response did not finish normally");
-            }
-            content_text(&response["content"], "text")
-        }
-        Provider::Openai => {
-            if response["status"] != "completed" {
-                bail!("OpenAI response did not complete");
-            }
-            let mut parts = Vec::new();
-            for item in response["output"]
-                .as_array()
-                .context("OpenAI response has no output")?
-            {
-                if item["type"] == "message" && item["role"] == "assistant" {
-                    parts.push(content_text(&item["content"], "output_text")?);
-                }
-            }
-            Ok(parts.join("\n"))
-        }
-        _ => unreachable!(),
+    )
+    .await?;
+    if response["stop_reason"] != "end_turn" {
+        bail!("Anthropic response did not finish normally");
     }
+    content_text(&response["content"], "text")
 }
 
-fn content_text(content: &Value, kind: &str) -> Result<String> {
-    let content = content
+async fn openai(settings: &Settings, prompt: &str) -> Result<String> {
+    let model = required_model(settings)?;
+    let response = json_response(
+        client(settings.timeout)?
+            .post("https://api.openai.com/v1/responses")
+            .bearer_auth(auth::key(ApiProvider::Openai)?)
+            .json(&json!({"model": model, "input": prompt, "store": false})),
+    )
+    .await?;
+    if response["status"] != "completed" {
+        bail!("OpenAI response did not complete");
+    }
+    let mut parts = Vec::new();
+    for item in response["output"]
         .as_array()
-        .context("provider response has no content array")?;
-    let parts: Vec<&str> = content
-        .iter()
-        .filter(|block| block["type"] == kind)
-        .filter_map(|block| block["text"].as_str())
-        .collect();
-    if parts.is_empty() {
-        bail!("provider response contains no message text");
+        .context("OpenAI response has no output")?
+    {
+        if item["type"] == "message" && item["role"] == "assistant" {
+            parts.push(content_text(&item["content"], "output_text")?);
+        }
     }
     Ok(parts.join("\n"))
 }
 
-async fn cli(settings: &Settings, prompt: &str) -> Result<String> {
-    // Do not expose the working tree or its agent instructions as implicit context.
-    let directory = tempfile::tempdir()?;
-    let mut command = match settings.provider {
-        Provider::ClaudeCode => {
-            let mut cmd = Command::new("claude");
-            cmd.args([
-                "--print",
-                "--output-format",
-                "json",
-                "--tools",
-                "",
-                "--strict-mcp-config",
-                "--mcp-config",
-                "{\"mcpServers\":{}}",
-                "--no-session-persistence",
-                "--safe-mode",
-            ]);
-            cmd
-        }
-        Provider::Codex => {
-            let mut cmd = Command::new("codex");
-            cmd.args([
-                "exec",
-                "--json",
-                "--color",
-                "never",
-                "--ephemeral",
-                "--sandbox",
-                "read-only",
-                "--skip-git-repo-check",
-                "--ignore-user-config",
-                "--ignore-rules",
-            ]);
-            cmd
-        }
-        _ => unreachable!(),
-    };
+async fn claude_code(settings: &Settings, prompt: &str) -> Result<String> {
+    let mut command = Command::new("claude");
+    command.args([
+        "--print",
+        "--output-format",
+        "json",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
+        "{\"mcpServers\":{}}",
+        "--no-session-persistence",
+        "--safe-mode",
+    ]);
     if let Some(model) = &settings.model {
         command.args(["--model", model]);
     }
-    if matches!(settings.provider, Provider::Codex) {
-        command.arg("-");
+    let stdout = run_cli(settings, command, prompt).await?;
+    let result: Value = serde_json::from_str(&stdout).context("invalid Claude Code JSON")?;
+    if result["is_error"] == true || result["subtype"] != "success" {
+        bail!("Claude Code did not finish successfully");
     }
-    command
-        .current_dir(directory.path())
-        .env("DIFFNIB_SKIP", "1")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command.spawn().with_context(|| {
-        format!(
-            "cannot start {}; install and authenticate its CLI first",
-            settings.provider.name()
-        )
-    })?;
-    let mut stdin = child.stdin.take().context("cannot open provider stdin")?;
-    let output = timeout(settings.timeout, async {
-        // Drain output concurrently with writing stdin to avoid pipe deadlocks.
-        let (written, output) = tokio::join!(
-            async {
-                stdin.write_all(prompt.as_bytes()).await?;
-                stdin.shutdown().await?;
-                drop(stdin);
-                Ok::<(), std::io::Error>(())
-            },
-            child.wait_with_output()
-        );
-        written?;
-        output
-    })
-    .await
-    .context("provider CLI timed out")??;
-    if !output.status.success() {
-        bail!(
-            "{} exited with {}; run the CLI directly to diagnose authentication or model access",
-            settings.provider.name(),
-            output.status
-        );
+    Ok(result["result"]
+        .as_str()
+        .context("Claude Code response has no result")?
+        .into())
+}
+
+async fn codex(settings: &Settings, prompt: &str) -> Result<String> {
+    let mut command = Command::new("codex");
+    command.args([
+        "exec",
+        "--json",
+        "--color",
+        "never",
+        "--ephemeral",
+        "--sandbox",
+        "read-only",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+    ]);
+    if let Some(model) = &settings.model {
+        command.args(["--model", model]);
     }
-    let stdout = String::from_utf8(output.stdout).context("CLI output is not UTF-8")?;
-    if matches!(settings.provider, Provider::ClaudeCode) {
-        let result: Value = serde_json::from_str(&stdout).context("invalid Claude Code JSON")?;
-        if result["is_error"] == true || result["subtype"] != "success" {
-            bail!("Claude Code did not finish successfully");
-        }
-        return Ok(result["result"]
-            .as_str()
-            .context("Claude Code response has no result")?
-            .into());
-    }
+    // Read the prompt from stdin; must follow all options.
+    command.arg("-");
+    let stdout = run_cli(settings, command, prompt).await?;
     let mut message = None;
     let mut completed = false;
     for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
@@ -224,20 +133,6 @@ async fn cli(settings: &Settings, prompt: &str) -> Result<String> {
         bail!("Codex turn did not complete");
     }
     message.context("Codex response contains no final message")
-}
-
-fn id(value: &Value) -> Result<&str> {
-    let id = value
-        .as_str()
-        .context("Cursor response is missing an identifier")?;
-    if id.is_empty()
-        || !id
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    {
-        bail!("Cursor returned an invalid identifier");
-    }
-    Ok(id)
 }
 
 async fn cursor(settings: &Settings, prompt: &str) -> Result<String> {
@@ -260,8 +155,8 @@ async fn cursor(settings: &Settings, prompt: &str) -> Result<String> {
             .json(&body),
     )
     .await?;
-    let agent = id(&created["agent"]["id"])?;
-    let run = id(&created["run"]["id"])?;
+    let agent = cursor_id(&created["agent"]["id"])?;
+    let run = cursor_id(&created["run"]["id"])?;
     let base = format!("https://api.cursor.com/v1/agents/{agent}");
     let result = timeout(settings.timeout.saturating_sub(start.elapsed()), async {
         loop {
@@ -309,4 +204,114 @@ async fn cursor(settings: &Settings, prompt: &str) -> Result<String> {
         eprintln!("diffnib: could not archive Cursor agent {agent}; manage it in your dashboard");
     }
     result
+}
+
+fn cursor_id(value: &Value) -> Result<&str> {
+    let id = value
+        .as_str()
+        .context("Cursor response is missing an identifier")?;
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    {
+        bail!("Cursor returned an invalid identifier");
+    }
+    Ok(id)
+}
+
+// --- HTTPS transport ------------------------------------------------------
+
+fn required_model(settings: &Settings) -> Result<&str> {
+    settings.model.as_deref().context(
+        "API providers require a model: use --model or git config --local diffnib.model MODEL",
+    )
+}
+
+fn client(duration: Duration) -> Result<Client> {
+    Ok(Client::builder()
+        .timeout(duration)
+        .connect_timeout(Duration::from_secs(10).min(duration))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
+async fn json_response(request: reqwest::RequestBuilder) -> Result<Value> {
+    let response = request.send().await.context("provider request failed")?;
+    let status = response.status();
+    if !status.is_success() {
+        // Error bodies can echo prompts and credentials; never include them in hook logs.
+        bail!(
+            "provider returned HTTP {status}; check credentials, model, quota and account access"
+        );
+    }
+    response
+        .json()
+        .await
+        .context("provider returned invalid JSON")
+}
+
+fn content_text(content: &Value, kind: &str) -> Result<String> {
+    let content = content
+        .as_array()
+        .context("provider response has no content array")?;
+    let parts: Vec<&str> = content
+        .iter()
+        .filter(|block| block["type"] == kind)
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    if parts.is_empty() {
+        bail!("provider response contains no message text");
+    }
+    Ok(parts.join("\n"))
+}
+
+// --- CLI transport --------------------------------------------------------
+
+/// Runs a provider CLI isolated from the repository, feeds it the prompt on
+/// stdin, and returns its stdout.
+async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Result<String> {
+    // Do not expose the working tree or its agent instructions as implicit context.
+    let directory = tempfile::tempdir()?;
+    command
+        .current_dir(directory.path())
+        .env("DIFFNIB_SKIP", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "cannot start {}; install and authenticate its CLI first",
+            settings.provider.name()
+        )
+    })?;
+    let mut stdin = child.stdin.take().context("cannot open provider stdin")?;
+    let output = timeout(settings.timeout, async {
+        // Drain output concurrently with writing stdin to avoid pipe deadlocks.
+        let (written, output) = tokio::join!(
+            async {
+                stdin.write_all(prompt.as_bytes()).await?;
+                stdin.shutdown().await?;
+                drop(stdin);
+                Ok::<(), std::io::Error>(())
+            },
+            child.wait_with_output()
+        );
+        written?;
+        output
+    })
+    .await
+    .context("provider CLI timed out")??;
+    if !output.status.success() {
+        bail!(
+            "{} exited with {}; run the CLI directly to diagnose authentication or model access",
+            settings.provider.name(),
+            output.status
+        );
+    }
+    String::from_utf8(output.stdout).context("CLI output is not UTF-8")
 }
