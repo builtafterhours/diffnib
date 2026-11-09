@@ -17,13 +17,48 @@ global setup without changing how you stage or review commits.
 
 ## Install
 
-Requires Rust/Cargo (edition 2024), Git, and a POSIX shell for the hook
-(macOS, Linux, or Git Bash on Windows).
-On Linux, building credential-store support also requires the D-Bus development
-libraries and `pkg-config` (for example, `libdbus-1-dev` and `pkg-config` on Debian).
+Requires Git and a POSIX shell for the hook (macOS, Linux, or Git Bash on Windows).
+
+### Prebuilt Binary
+
+Each [release](https://github.com/builtafterhours/diffnib/releases) has binaries for:
+
+| Platform | Archive |
+| --- | --- |
+| macOS, Apple silicon and Intel | `diffnib-<version>-universal2-apple-darwin.tar.gz` |
+| Linux x86_64, any distribution (static) | `diffnib-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux arm64, any distribution (static) | `diffnib-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| Windows x86_64 | `diffnib-<version>-x86_64-pc-windows-gnu.zip` (or `.tar.gz`) |
+
+`install.sh` picks the right archive, verifies it against the release's
+`SHA256SUMS`, and installs it. It uses the GitHub CLI when signed in (required
+while the repository is private) and otherwise curl or wget:
+
+```sh
+sh install.sh                          # latest release into ~/.local/bin
+sh install.sh --version 0.2.0          # a specific release
+sh install.sh --dir /usr/local/bin     # or set DIFFNIB_INSTALL_DIR
+```
+
+Run it again to upgrade. To install by hand, extract the archive and put
+`diffnib` (`diffnib.exe` on Windows) anywhere on your `PATH`. The Linux binaries
+include their own D-Bus client, so saved API keys work without extra packages
+wherever a Secret Service (GNOME Keyring, KWallet) is running.
+
+### From Source
+
+Requires Rust/Cargo (edition 2024) and a C compiler. On Linux, either install
+the D-Bus development libraries and `pkg-config` (for example, `libdbus-1-dev`
+and `pkg-config` on Debian), or add `--features vendored` to build libdbus from
+source instead.
 
 ```sh
 cargo install --path /path/to/diffnib --locked
+```
+
+### Enable The Hook
+
+```sh
 cd /path/to/your/repo
 diffnib install --provider claude-code
 git add src/main.rs
@@ -39,7 +74,7 @@ with an existing hook by calling `diffnib hook "$@"` from it.
 
 ### Global Command, Per-Repository Hooks
 
-`cargo install` installs the command once, normally into `~/.cargo/bin`. Ensure
+`install.sh` (or `cargo install`) installs the command once, into `~/.local/bin` (or `~/.cargo/bin`). Ensure
 that directory is on your `PATH`. This alone does **not** activate hooks anywhere.
 Run `diffnib install` inside each repository you want to opt in. This is the
 recommended approach when repositories have different privacy requirements or
