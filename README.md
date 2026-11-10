@@ -84,6 +84,7 @@ and network latency vary.
 
 ## Documentation
 
+- [Agent installation instructions](docs/agent-installation.md): give an agent this guide for guided binary, provider/model, and global hook setup.
 - [Full configuration guide](docs/configuration.md): every setting, precedence, and examples.
 - [Global setup and shared hooks](docs/configuration.md#one-shared-hook-for-all-repositories).
 - [Saved API keys](docs/configuration.md#save-an-api-key-once).
