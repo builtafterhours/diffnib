@@ -27,14 +27,15 @@ run `git commit`, and review the generated message in your usual editor.
 
 ## Quickstart
 
-Requires Rust/Cargo with edition 2024 support, Git, and a POSIX shell. Ensure
-`~/.cargo/bin` is on your `PATH`. See the [installation guide](docs/configuration.md#install)
-for Linux build requirements and platform details.
+Requires Git and a POSIX shell (Git Bash on Windows). No Rust toolchain needed:
+the installer downloads a prebuilt binary for macOS (Apple silicon or Intel),
+Linux (x86_64 or arm64, any distribution), or Windows x86_64 into `~/.local/bin`.
+Ensure that directory is on your `PATH`. See the [installation guide](docs/configuration.md#install)
+for other locations and building from source.
 
 ```sh
-git clone https://github.com/builtafterhours/diffnib.git
-cd diffnib
-cargo install --path . --locked
+# While the repository is private, this needs the GitHub CLI signed in (gh auth login).
+gh release download --repo builtafterhours/diffnib --pattern install.sh --output - | sh
 
 # Save your Anthropic API key once at the hidden prompt.
 diffnib auth login --provider anthropic

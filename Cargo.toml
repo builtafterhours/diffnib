@@ -16,3 +16,13 @@ rpassword = "7"
 serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "time"] }
+
+[features]
+# Build libdbus from source and link it statically (Linux/BSD only; no-op elsewhere).
+# Used for release binaries so they have no runtime D-Bus library dependency.
+vendored = ["keyring/vendored"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
