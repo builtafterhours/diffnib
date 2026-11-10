@@ -75,10 +75,10 @@ jobs:
             for f in /dist/*.tar.gz; do tar -xzf "$f"; done
             ./diffnib-$VERSION-x86_64-unknown-linux-musl/diffnib --version | grep -Fx "diffnib $VERSION"
             file diffnib-$VERSION-*/diffnib* | tee /dev/stderr > types
-            grep -q "x86_64-unknown-linux-musl/diffnib: ELF 64-bit.*x86-64.*statically linked" types
-            grep -q "aarch64-unknown-linux-musl/diffnib: ELF 64-bit.*ARM aarch64.*statically linked" types
-            grep -q "universal2-apple-darwin/diffnib: Mach-O universal binary with 2 architectures" types
-            grep -q "x86_64-pc-windows-gnu/diffnib.exe: PE32+ executable.*x86-64" types
+            grep -q "x86_64-unknown-linux-musl/diffnib:[[:space:]]*ELF 64-bit.*x86-64.*statically linked" types
+            grep -q "aarch64-unknown-linux-musl/diffnib:[[:space:]]*ELF 64-bit.*ARM aarch64.*statically linked" types
+            grep -q "universal2-apple-darwin/diffnib:[[:space:]]*Mach-O universal binary with 2 architectures" types
+            grep -q "x86_64-pc-windows-gnu/diffnib.exe:[[:space:]]*PE32+ executable.*x86-64" types
           '
           (cd dist && sha256sum -c SHA256SUMS)
 
