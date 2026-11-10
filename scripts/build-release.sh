@@ -36,6 +36,9 @@ docker run --rm --platform linux/amd64 \
     cp -r /src /build
     cd /build
     rm -rf target dist
+    # Stamp the package and its lockfile entry together so --locked builds report the release version.
+    sed -i "s/^version = \"[^\"]*\"$/version = \"$VERSION\"/" Cargo.toml
+    sed -i "/^name = \"diffnib\"$/ { n; s/^version = .*/version = \"$VERSION\"/; }" Cargo.lock
     for target in $TARGETS; do
       echo "::group::build $target"
       case "$target" in
