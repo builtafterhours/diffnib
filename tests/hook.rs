@@ -6,7 +6,7 @@
 use std::{
     ffi::OsStr,
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -108,6 +108,11 @@ impl Sandbox {
             self.bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        self.command_with_path(program, &path)
+    }
+
+    /// Like `command`, but with `path` as the whole PATH, for a test that must leave a provider out.
+    fn command_with_path(&self, program: impl AsRef<OsStr>, path: &str) -> Command {
         let mut command = Command::new(program);
         // Inherited Git settings (command-scope configuration, repository paths, templates) would
         // point the test at something outside the sandbox.
@@ -1036,6 +1041,38 @@ fn provider_that_exits_successfully_without_reading_the_prompt_fails() {
     assert!(
         stderr.contains("claude-code did not read the whole prompt"),
         "the error should name the provider and the unread prompt:\n{stderr}"
+    );
+    assert!(output.stdout.is_empty(), "no message should be printed");
+}
+
+/// The real Git, found on the inherited PATH, so a test can offer Git and nothing else.
+fn real_git() -> PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|directory| directory.join("git"))
+        .find(|candidate| candidate.is_file())
+        .expect("git on PATH")
+}
+
+#[test]
+fn missing_provider_cli_is_reported_with_install_advice() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("new.txt", "new\n");
+    // PATH holds Git and no claude, so the stand-in in the sandbox's bin directory is not found.
+    let git_only = sandbox.path("git-only");
+    fs::create_dir(&git_only).expect("create Git-only directory");
+    symlink(real_git(), git_only.join("git")).expect("link Git");
+
+    let output = sandbox
+        .command_with_path(DIFFNIB, git_only.to_str().expect("UTF-8 path"))
+        .arg("generate")
+        .output()
+        .expect("run diffnib generate");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "generate should fail:\n{stderr}");
+    assert!(
+        stderr.contains("cannot start claude-code; install and authenticate its CLI first"),
+        "the missing CLI should be named with the install advice:\n{stderr}"
     );
     assert!(output.stdout.is_empty(), "no message should be printed");
 }

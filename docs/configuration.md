@@ -155,7 +155,9 @@ to opt out just one repository when it uses the shared path.
 Use a current Claude Code CLI supporting `--safe-mode` and a current Codex CLI
 supporting `--ignore-user-config` and `--ignore-rules`. Authenticate each CLI
 before using the hook. The CLI providers use their own login mechanism; DiffNib
-does not extract or reuse their OAuth tokens for API requests.
+does not extract or reuse their OAuth tokens for API requests. On Windows, DiffNib
+starts `claude` and `codex` from an `.exe` or `.cmd` file found on PATH, so a CLI
+installed through npm, which is a `.cmd` file, works.
 
 ### Save An API Key Once
 
