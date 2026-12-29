@@ -157,7 +157,7 @@ impl Sandbox {
 
     /// Installs a hook of the user's own that writes `text` above Git's buffer, keeps a copy of the
     /// result as `before-diffnib`, and then runs DiffNib's hook as the documentation describes.
-    fn chain_after(&self, text: &str) {
+    fn chain_after(&self, text: impl AsRef<[u8]>) {
         let (added, before) = (self.path("chained-text"), self.path("before-diffnib"));
         fs::write(&added, text).expect("write chained text");
         let hooks = self.repo.join(".git/hooks");
@@ -921,5 +921,46 @@ fn verbose_commit_with_undecodable_staged_file_keeps_git_footer_bytes() {
             [format!("{GENERATED}\n\n").as_bytes(), &reference].concat(),
             "{args:?}"
         );
+    }
+}
+
+#[test]
+fn undecodable_text_from_a_chained_hook_is_kept_and_provider_not_started() {
+    // Each case: the cleanup mode, commit arguments, and what the chained hook writes above Git's
+    // buffer. Git commits the Latin-1 subject in each, so DiffNib must not take it for a comment
+    // or for part of Git's verbose footer.
+    let subject: &[u8] = b"Caf\xe9 : subject from chained hook\n";
+    let cases: [(&str, &[&str], String); 4] = [
+        ("whitespace", &["-v"], "\n# ".to_owned()),
+        ("whitespace", &[], "\n# ".to_owned()),
+        ("whitespace", &[], format!("\n# {SCISSORS}\n# ")),
+        ("strip", &[], format!("\n# {SCISSORS}\n# Note\n")),
+    ];
+    for (cleanup, commit_args, above) in cases {
+        let name = format!("{cleanup} {commit_args:?} {above:?}");
+        let text = [above.as_bytes(), subject].concat();
+        let sandbox = Sandbox::new();
+        sandbox.set_config("commit.cleanup", cleanup);
+        sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
+        sandbox.stage("latin1.txt", b"caf\xe9 au lait\n");
+        sandbox.chain_after(&text);
+
+        let commit = sandbox.commit(commit_args, true);
+
+        assert!(
+            commit.output.status.success(),
+            "{name}: commit failed: {}",
+            String::from_utf8_lossy(&commit.output.stderr)
+        );
+        assert!(!sandbox.provider_started(), "{name}: provider ran");
+        let before = fs::read(sandbox.path("before-diffnib")).expect("read copy");
+        assert!(before.starts_with(&text), "{name}");
+        assert_eq!(commit.raw, before, "{name}: user text must not be changed");
+        let message = sandbox.git(&["log", "-1", "--encoding=UTF-8", "--format=%B"]);
+        assert!(
+            message.contains("Caf\u{e9} : subject from chained hook\n"),
+            "{name}: {message}"
+        );
+        assert!(!message.contains(GENERATED), "{name}: {message}");
     }
 }

@@ -13,14 +13,9 @@ fn is_scissors(line: &[u8], comment: &str) -> bool {
         == Some(SCISSORS.as_bytes())
 }
 
-/// A line of only whitespace. A line that is not UTF-8 holds text, so it is not blank.
-fn is_blank(line: &[u8]) -> bool {
-    std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty())
-}
-
 /// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it
-/// does not, so the user's text is left alone. The buffer is read as bytes: Git's verbose footer
-/// holds the staged diff, which may not be UTF-8, and the decision needs only markers and blanks.
+/// does not, so the user's text is left alone. Only the diff in Git's verbose footer may hold
+/// bytes that are not UTF-8; anywhere else they may be the user's, even on a marker line.
 fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool {
     let starts_blank = buffer.starts_with(b"\n");
     // Other cleanup modes keep marker lines in the commit, so one at the top may be the user's
@@ -36,9 +31,23 @@ fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool
     let footer = lines.windows(2).position(|pair| {
         starts_blank && is_scissors(pair[0], comment) && pair[1].starts_with(comment.as_bytes())
     });
-    lines[..footer.unwrap_or(lines.len())]
+    let head = footer.unwrap_or(lines.len());
+    // Git's diff follows the footer's comment lines. Without a diff, all of the buffer must be UTF-8.
+    let guidance = lines[head..]
         .iter()
-        .all(|line| is_blank(line) || line.starts_with(comment.as_bytes()))
+        .take_while(|line| line.starts_with(comment.as_bytes()));
+    let diff = head + guidance.count();
+    let has_diff = lines
+        .get(diff)
+        .is_some_and(|line| line.starts_with(b"diff --") || line.starts_with(b"Submodule "));
+    let decodable = if has_diff { diff } else { lines.len() };
+    lines[..decodable]
+        .iter()
+        .enumerate()
+        .all(|(at, line)| match std::str::from_utf8(line) {
+            Ok(text) => at >= head || text.trim().is_empty() || text.starts_with(comment),
+            Err(_) => false,
+        })
 }
 
 fn managed(path: &Path) -> bool {
@@ -112,7 +121,7 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
     let original = fs::read(path).context("cannot read commit message file")?;
     let comment = git::comment_marker()?;
     // Preserve templates and existing messages; only an empty editor buffer is populated. The
-    // buffer is never decoded, so a staged file in another encoding cannot block the message.
+    // whole buffer is not decoded: a verbose footer may hold a staged file in another encoding.
     if !is_empty_message(
         &original,
         comment,
