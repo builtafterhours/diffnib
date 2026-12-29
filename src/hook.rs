@@ -14,16 +14,19 @@ fn is_scissors(line: &[u8], comment: &str) -> bool {
         == Some(SCISSORS.as_bytes())
 }
 
-/// Whether a line is a comment. When the marker ends in a letter or digit, as `S` does, the line is
-/// a comment only if the marker is followed by a space, a tab or nothing: otherwise a line of text
-/// that begins with those characters, such as the trailer "Signed-off-by: ...", would count. Other
-/// markers match any line that begins with them, as before.
+/// Whether a line is surely a comment. A marker holding a letter or digit, as `S` or `Signed-` does,
+/// may also begin a line of text such as the trailer "Signed-off-by: ...". Git follows its marker
+/// with a space, a tab or nothing, so only such a line counts. If the marker holds a colon too, it
+/// may be a trailer's whole key, which leaves no way to tell the two apart: no line counts.
+/// Other markers, such as `#`, match any line that begins with them.
 fn is_comment_line(line: &[u8], comment: &str) -> bool {
     let Some(rest) = line.strip_prefix(comment.as_bytes()) else {
         return false;
     };
-    let ends_in_word = comment.ends_with(|c: char| c.is_ascii_alphanumeric());
-    !ends_in_word || rest.is_empty() || rest.starts_with(b" ") || rest.starts_with(b"\t")
+    if !comment.contains(|c: char| c.is_ascii_alphanumeric()) {
+        return true;
+    }
+    !comment.contains(':') && matches!(rest.first(), None | Some(b' ' | b'\t'))
 }
 
 /// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it

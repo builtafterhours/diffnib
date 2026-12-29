@@ -629,15 +629,23 @@ fn signed_off_commit_fills_message_above_git_sign_off() {
 }
 
 #[test]
-fn comment_char_s_with_whitespace_cleanup_fills_plain_and_signed_off_commits() {
-    // A marker that ends in a letter counts only as a whole comment line. Git's own lines under
+fn marker_that_begins_a_sign_off_still_fills_plain_and_signed_off_commits() {
+    // A marker that holds a letter counts only as a whole comment line. Git's own lines under
     // it, the help text here, must still be recognised for a plain commit and for a signed-off one.
     // With whitespace cleanup Git keeps the help text in the saved message, so the trailer is
     // checked by the other cases, not here.
-    let cases: [&[&str]; 2] = [&[], &["-s"]];
-    for args in cases {
+    let cases: [(&str, &str, &[&str]); 4] = [
+        ("core.commentChar", "S", &[]),
+        ("core.commentChar", "S", &["-s"]),
+        ("core.commentString", "Signed-", &[]),
+        ("core.commentString", "Signed-", &["-s"]),
+    ];
+    for (key, marker, args) in cases {
         let sandbox = Sandbox::new();
-        sandbox.set_config("core.commentChar", "S");
+        if key == "core.commentString" && !sandbox.git_reads_comment_string() {
+            continue;
+        }
+        sandbox.set_config(key, marker);
         sandbox.set_config("commit.cleanup", "whitespace");
         sandbox.install();
         sandbox.stage("a.txt", "change\n");
@@ -646,17 +654,23 @@ fn comment_char_s_with_whitespace_cleanup_fills_plain_and_signed_off_commits() {
 
         assert!(
             buffer.starts_with(&format!("{GENERATED}\n")),
-            "{args:?}:\n{buffer}"
+            "{marker} {args:?}:\n{buffer}"
         );
-        assert!(buffer.contains("\nS Please enter"), "{args:?}:\n{buffer}");
+        assert!(
+            buffer.contains(&format!("\n{marker} Please enter")),
+            "{marker} {args:?}:\n{buffer}"
+        );
         if args.contains(&"-s") {
             assert!(
                 buffer.contains(&format!("\n{}", sign_off_line(COMMITTER))),
-                "{args:?}: Git's sign-off must be kept:\n{buffer}"
+                "{marker} {args:?}: Git's sign-off must be kept:\n{buffer}"
             );
         }
-        assert!(sandbox.provider_started(), "{args:?}: provider must run");
-        assert_eq!(sandbox.last_subject(), GENERATED, "{args:?}");
+        assert!(
+            sandbox.provider_started(),
+            "{marker} {args:?}: provider must run"
+        );
+        assert_eq!(sandbox.last_subject(), GENERATED, "{marker} {args:?}");
     }
 }
 
@@ -686,7 +700,21 @@ fn signed_off_buffer_with_other_text_is_kept_and_provider_not_started() {
     // A comment character that begins "Signed-off-by", with whitespace cleanup, which keeps
     // comment lines: the sign-off lines then look like comments unless they are told apart.
     let overlap: Settings = &[("core.commentChar", "S"), ("commit.cleanup", "whitespace")];
-    let cases: [(&str, Settings, &[&str], Change); 5] = [
+    let signed: Settings = &[
+        ("core.commentString", "Signed-"),
+        ("commit.cleanup", "whitespace"),
+    ];
+    let signed_off_by: Settings = &[
+        ("core.commentString", "Signed-off-by:"),
+        ("commit.cleanup", "whitespace"),
+    ];
+    let reviewed: Settings = &[("core.commentString", "Reviewed-")];
+    let other_sign_off: &[&str] = &[
+        "-s",
+        "--trailer",
+        "Signed-off-by: Other <other@example.invalid>",
+    ];
+    let cases: [(&str, Settings, &[&str], Change); 8] = [
         ("subject above the sign-off", none, &["-s"], |git| {
             format!("Fix the parser\n{git}")
         }),
@@ -728,16 +756,36 @@ fn signed_off_buffer_with_other_text_is_kept_and_provider_not_started() {
         (
             "another sign-off under a comment character that begins it",
             overlap,
-            &[
-                "-s",
-                "--trailer",
-                "Signed-off-by: Other <other@example.invalid>",
-            ],
+            other_sign_off,
+            |git| git.to_owned(),
+        ),
+        (
+            "another sign-off under a marker that begins it and ends in punctuation",
+            signed,
+            other_sign_off,
+            |git| git.to_owned(),
+        ),
+        (
+            "another sign-off under a marker that is its whole key",
+            signed_off_by,
+            other_sign_off,
+            |git| git.to_owned(),
+        ),
+        (
+            "another trailer under a marker that begins it",
+            reviewed,
+            &["--trailer", "Reviewed-by: Other <other@example.invalid>"],
             |git| git.to_owned(),
         ),
     ];
     for (name, settings, args, change) in cases {
         let sandbox = Sandbox::new();
+        // Git before 2.45 ignores core.commentString, so the marker would not overlap.
+        if settings.iter().any(|(key, _)| *key == "core.commentString")
+            && !sandbox.git_reads_comment_string()
+        {
+            continue;
+        }
         for (key, value) in settings {
             sandbox.set_config(key, value);
         }
