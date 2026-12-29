@@ -117,7 +117,7 @@ fn config_values(pattern: &str) -> Result<Vec<(String, String)>> {
 
 fn load_config() -> Result<HashMap<String, String>> {
     // Reuse one snapshot. Last occurrence wins, matching `git config --get` for scalar values.
-    Ok(config_values("^diffnib\\.")?
+    Ok(config_values("^(diffnib\\.|commit\\.cleanup$)")?
         .into_iter()
         .map(|(key, value)| (key, value.trim_end().to_owned()))
         .collect())

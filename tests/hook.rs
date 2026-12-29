@@ -143,6 +143,23 @@ impl Sandbox {
         );
     }
 
+    /// Installs a hook of the user's own that writes `text` above Git's buffer, keeps a copy of the
+    /// result as `before-diffnib`, and then runs DiffNib's hook as the documentation describes.
+    fn chain_after(&self, text: &str) {
+        let (added, before) = (self.path("chained-text"), self.path("before-diffnib"));
+        fs::write(&added, text).expect("write chained text");
+        let hooks = self.repo.join(".git/hooks");
+        fs::create_dir_all(&hooks).expect("create hooks directory");
+        write_script(
+            &hooks.join("prepare-commit-msg"),
+            &format!(
+                "cat '{}' \"$1\" > '{before}' && cat '{before}' > \"$1\"\nexec '{DIFFNIB}' hook \"$@\"\n",
+                added.display(),
+                before = before.display()
+            ),
+        );
+    }
+
     fn stage(&self, name: &str, contents: &str) {
         fs::write(self.repo.join(name), contents).expect("write staged file");
         self.git(&["add", name]);
@@ -377,6 +394,67 @@ fn user_text_above_git_text_is_kept_and_provider_not_started() {
             "{name}: provider must not run for a message the user wrote"
         );
     }
+}
+
+#[test]
+fn text_git_would_commit_is_kept_when_a_chained_hook_writes_it() {
+    // Each case: the cleanup mode, what the chained hook writes, and the subject in it.
+    let cases = [
+        (
+            "strip",
+            format!("// {SCISSORS}\nUser-written subject\n"),
+            "User-written subject",
+        ),
+        (
+            "whitespace",
+            "// User-written subject\n".to_owned(),
+            "// User-written subject",
+        ),
+    ];
+    for (cleanup, text, subject) in cases {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("core.commentString", "//");
+        sandbox.set_config("commit.cleanup", cleanup);
+        sandbox.stage("a.txt", "change\n");
+        sandbox.chain_after(&text);
+
+        let buffer = sandbox.assert_committed(&[]);
+
+        let before = fs::read_to_string(sandbox.path("before-diffnib")).expect("read copy");
+        assert!(before.starts_with(&text), "{cleanup}: {before}");
+        assert_eq!(buffer, before, "{cleanup}: user text must not be changed");
+        assert!(!sandbox.provider_started(), "{cleanup}: provider ran");
+        let message = sandbox.git(&["log", "-1", "--format=%B"]);
+        assert!(message.contains(subject), "{cleanup}: {message}");
+    }
+}
+
+#[test]
+fn chained_hook_comment_does_not_stop_generation() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("a.txt", "change\n");
+    sandbox.chain_after("# Written by another hook\n");
+
+    let buffer = sandbox.assert_committed(&[]);
+
+    assert!(buffer.starts_with(&format!("{GENERATED}\n\n# Written by another hook\n")));
+    assert_eq!(sandbox.last_subject(), GENERATED);
+}
+
+#[test]
+fn verbose_commit_with_scissors_cleanup_fills_message() {
+    let sandbox = Sandbox::new();
+    sandbox.set_config("commit.cleanup", "scissors");
+    sandbox.install();
+    sandbox.stage("a.txt", "change\n");
+    let reference = sandbox.commit(&["-v"], false).buffer;
+
+    let buffer = sandbox.assert_committed(&["-v"]);
+
+    assert!(buffer.starts_with(&format!("{GENERATED}\n")), "{buffer}");
+    assert!(from_scissors(&buffer).contains("+change"));
+    assert_eq!(from_scissors(&buffer), from_scissors(&reference));
+    assert_eq!(sandbox.last_subject(), GENERATED);
 }
 
 #[test]

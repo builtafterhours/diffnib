@@ -13,6 +13,31 @@ fn is_scissors(line: &str, comment: &str) -> bool {
         == Some(SCISSORS)
 }
 
+/// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it
+/// does not, so the user's text is left alone.
+fn is_empty_message(text: &str, comment: &str, cleanup: Option<&str>) -> bool {
+    // Other cleanup modes keep marker lines in the commit, so one at the top may be the user's
+    // subject. Git starts its own text with an empty line.
+    let strips_comments = matches!(cleanup, None | Some("default" | "strip"));
+    if !strips_comments && !text.is_empty() && !text.starts_with('\n') {
+        return false;
+    }
+    let is_text = |line: &&str| !line.trim().is_empty() && !line.starts_with(comment);
+    let mut lines = text.split('\n');
+    match lines
+        .by_ref()
+        .take_while(|line| !is_scissors(line, comment))
+        .find(is_text)
+    {
+        Some(_) => false,
+        // A scissors line starts a verbose footer only if Git's diff is the first text below it.
+        // Without a diff it is one more comment, and text below it belongs to the message.
+        None => lines
+            .find(is_text)
+            .is_none_or(|line| line.starts_with("diff --")),
+    }
+}
+
 fn managed(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|s| s.lines().nth(1) == Some(MARKER))
 }
@@ -85,12 +110,7 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
     let text = std::str::from_utf8(&original).context("message file is not UTF-8")?;
     let comment = git::comment_marker()?;
     // Preserve templates and existing messages; only an empty editor buffer is populated.
-    // For a verbose commit, only the text above the scissors line is the message.
-    if text
-        .split('\n')
-        .take_while(|line| !is_scissors(line, comment))
-        .any(|line| !line.trim().is_empty() && !line.starts_with(comment))
-    {
+    if !is_empty_message(text, comment, git::config("commit.cleanup")?.as_deref()) {
         return Ok(());
     }
     let settings = Settings::load(None, None)?;

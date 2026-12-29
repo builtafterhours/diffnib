@@ -384,7 +384,11 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
   Comments are recognised with the marker the installed Git uses, from
   `core.commentChar` or `core.commentString` (Git 2.45 and later). For `commit -v`,
   only the text above Git's scissors line is checked, and the diff below it is
-  kept as written. Explicit `-m`/`-F` messages, templates, merge/squash messages,
+  kept as written. When `commit.cleanup` keeps comment lines (`whitespace`,
+  `verbatim` or `scissors`), a buffer that starts with one is left alone.
+  Two limits: Git does not tell the hook about a `--cleanup` option on the command
+  line, and comment lines placed after Git's leading blank line look like Git's
+  own help text, so neither stops generation. Explicit `-m`/`-F` messages, templates, merge/squash messages,
   reused messages, amend and rebase messages are preserved, with no provider call.
 - Initial commits, deletions, and binary-file summaries work through Git's own
   cached diff. External diff helpers and text conversion drivers are disabled.
