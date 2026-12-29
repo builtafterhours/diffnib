@@ -994,6 +994,40 @@ fn undecodable_comment_lines_that_are_not_git_author_line_are_kept() {
 }
 
 #[test]
+fn author_line_with_full_width_colon_label_fills_message() {
+    // Git's Chinese translations end the author label with a full-width colon, U+FF1A, then spaces.
+    // The author line must still be recognised, so the message is filled in.
+    let author: &[u8] = b"Jos\xe9 <other@example.invalid>";
+    let author_arg = [b"--author=".as_slice(), author].concat();
+    let sandbox = Sandbox::new();
+    sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
+    sandbox.install();
+    sandbox.stage("a.txt", "change\n");
+    let mut all_args = os_args(&[]);
+    all_args.push(OsStr::from_bytes(&author_arg));
+    let git_text = sandbox.git_buffer_os(&all_args).raw;
+    let prepared = replace_once(
+        &git_text,
+        b"# Author:",
+        "# \u{4f5c}\u{8005}\u{ff1a}".as_bytes(),
+    );
+    assert!(contains_bytes(&prepared, author));
+    let file = sandbox.path("prepared-message");
+    fs::write(&file, &prepared).expect("write prepared message");
+
+    let output = sandbox.run_hook_for_author(&file, b"Jos\xe9", "other@example.invalid");
+
+    assert!(output.status.success(), "hook failed");
+    let filled = fs::read(&file).expect("read message");
+    assert!(
+        filled.starts_with(format!("{GENERATED}\n").as_bytes()),
+        "the generated message must open the buffer:\n{}",
+        String::from_utf8_lossy(&filled)
+    );
+    assert!(sandbox.provider_started(), "provider must run");
+}
+
+#[test]
 fn author_lookalike_chained_above_git_help_text_is_kept_in_a_real_commit() {
     // A chained hook writes a comment under a bare marker, with another name and the author's email.
     // With whitespace cleanup Git keeps comments, so the editor must get the buffer exactly as the

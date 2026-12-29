@@ -404,8 +404,9 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
   `verbatim` or `scissors`), only a buffer that is empty or starts with a blank
   line is populated. Git's own author line, which holds the author's name and email in
   an older encoding such as Latin-1 unchanged, is accepted when a bare comment line is
-  directly above it and the label ends in a colon; any other comment line that is not
-  UTF-8, including one with another name and the author's email, leaves the buffer alone.
+  directly above it and the label ends in a colon, ASCII or full-width; any other comment
+  line that is not UTF-8, including one with another name and the author's email, leaves
+  the buffer alone.
   Limits: only the `commit.cleanup` setting counts, because Git does not tell the
   hook about `--cleanup` on the command line. Text another hook places after a
   leading blank line, in the form of Git's comments or footer, cannot be told from
