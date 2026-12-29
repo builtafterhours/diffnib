@@ -539,50 +539,124 @@ fn commit_verbose_config_gives_hook_the_same_verbose_buffer() {
 
 #[test]
 fn signed_off_commit_fills_message_above_git_sign_off() {
-    // Each case: the committer's name, the commit arguments and the commit.status setting. The
-    // sign-off names the committer, not --author, and a name may hold accents and double spaces.
-    let cases: [(&str, &[&str], Option<&str>); 3] = [
-        ("DiffNib Test", &["-s"], None),
-        ("Zoë  Tést", &["-s"], Some("false")),
+    type Settings = &'static [(&'static str, &'static str)];
+    // Each case: the committer's name as bytes, the Git settings and the commit arguments. The
+    // sign-off names the committer, not --author. A name may hold accents, double spaces or, with
+    // i18n.commitEncoding=ISO-8859-1, bytes that are not UTF-8, so the sign-off is compared as bytes.
+    let cases: [(&[u8], Settings, &[&str]); 5] = [
+        (b"DiffNib Test", &[], &["-s"]),
+        ("Zoë  Tést".as_bytes(), &[], &["-s"]),
         (
-            "DiffNib Test",
+            b"Jos\xe9",
+            &[("i18n.commitEncoding", "ISO-8859-1")],
+            &["-s"],
+        ),
+        (b"DiffNib Test", &[("commit.status", "false")], &["-s"]),
+        (
+            b"DiffNib Test",
+            &[],
             &["-s", "--author=Other <other@example.invalid>"],
-            None,
         ),
     ];
-    for (name, args, status) in cases {
+    for (name, settings, args) in cases {
         let sandbox = Sandbox::new();
-        sandbox.set_config("user.name", name);
-        if let Some(value) = status {
-            sandbox.set_config("commit.status", value);
+        for (key, value) in settings {
+            sandbox.set_config(key, value);
         }
+        // Git's name is set as its own bytes, which need not be UTF-8.
+        let set = sandbox
+            .command("git")
+            .args(["config", "--local", "user.name"])
+            .arg(OsStr::from_bytes(name))
+            .status()
+            .expect("set the committer name");
+        assert!(set.success());
         sandbox.install();
         sandbox.stage("a.txt", "change\n");
-        let identity = format!("{name} <test@example.invalid>");
+        let mut identity = name.to_vec();
+        identity.extend_from_slice(b" <test@example.invalid>");
+        let mut sign_off = b"\nSigned-off-by: ".to_vec();
+        sign_off.extend_from_slice(&identity);
+        sign_off.push(b'\n');
+
+        let commit = sandbox.commit(args, true);
+
+        assert!(
+            commit.output.status.success(),
+            "{name:?}: commit failed: {}",
+            String::from_utf8_lossy(&commit.output.stderr)
+        );
+        assert!(
+            commit.raw.starts_with(format!("{GENERATED}\n").as_bytes()),
+            "{name:?}: the generated message must open the buffer:\n{}",
+            commit.buffer
+        );
+        assert!(
+            commit
+                .raw
+                .windows(sign_off.len())
+                .any(|window| window == sign_off),
+            "{name:?}: Git's sign-off must be kept byte for byte:\n{}",
+            commit.buffer
+        );
+        if settings.contains(&("commit.status", "false")) {
+            // With commit.status off, nothing follows the sign-off.
+            assert!(
+                commit.raw.ends_with(&sign_off),
+                "{name:?}:\n{}",
+                commit.buffer
+            );
+        }
+        assert!(sandbox.provider_started(), "{name:?}: provider must run");
+        assert_eq!(sandbox.last_subject(), GENERATED, "{name:?}");
+        // Git's trailer parser reads the sign-off; valueonly ends each value with a blank line.
+        let trailer = sandbox
+            .command("git")
+            .args([
+                "log",
+                "-1",
+                "--format=%(trailers:key=Signed-off-by,valueonly)",
+            ])
+            .output()
+            .expect("run git log");
+        assert!(trailer.status.success());
+        assert_eq!(
+            trailer.stdout.trim_ascii_end(),
+            identity.as_slice(),
+            "{name:?}: Git must read the committer's sign-off as a trailer"
+        );
+    }
+}
+
+#[test]
+fn comment_char_s_with_whitespace_cleanup_fills_plain_and_signed_off_commits() {
+    // A marker that ends in a letter counts only as a whole comment line. Git's own lines under
+    // it, the help text here, must still be recognised for a plain commit and for a signed-off one.
+    // With whitespace cleanup Git keeps the help text in the saved message, so the trailer is
+    // checked by the other cases, not here.
+    let cases: [&[&str]; 2] = [&[], &["-s"]];
+    for args in cases {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("core.commentChar", "S");
+        sandbox.set_config("commit.cleanup", "whitespace");
+        sandbox.install();
+        sandbox.stage("a.txt", "change\n");
 
         let buffer = sandbox.assert_committed(args);
 
-        assert_message_above_sign_off(&buffer, &identity);
-        if status.is_some() {
-            // With commit.status off, nothing follows the sign-off.
+        assert!(
+            buffer.starts_with(&format!("{GENERATED}\n")),
+            "{args:?}:\n{buffer}"
+        );
+        assert!(buffer.contains("\nS Please enter"), "{args:?}:\n{buffer}");
+        if args.contains(&"-s") {
             assert!(
-                buffer.ends_with(&sign_off_line(&identity)),
-                "{name}:\n{buffer}"
+                buffer.contains(&format!("\n{}", sign_off_line(COMMITTER))),
+                "{args:?}: Git's sign-off must be kept:\n{buffer}"
             );
         }
-        assert!(sandbox.provider_started(), "{name}: provider must run");
-        assert_eq!(sandbox.last_subject(), GENERATED, "{name}");
-        // Git's trailer parser reads the sign-off; valueonly ends each value with a blank line.
-        let trailer = sandbox.git(&[
-            "log",
-            "-1",
-            "--format=%(trailers:key=Signed-off-by,valueonly)",
-        ]);
-        assert_eq!(
-            trailer.trim_end(),
-            identity,
-            "{name}: Git must read the committer's sign-off as a trailer"
-        );
+        assert!(sandbox.provider_started(), "{args:?}: provider must run");
+        assert_eq!(sandbox.last_subject(), GENERATED, "{args:?}");
     }
 }
 
@@ -599,62 +673,6 @@ fn signed_off_verbose_commit_fills_message_and_keeps_git_footer() {
     assert!(from_scissors(&buffer).contains("+change"));
     assert_eq!(from_scissors(&buffer), from_scissors(&reference));
     assert_eq!(sandbox.last_subject(), GENERATED);
-}
-
-#[test]
-fn signed_off_with_latin1_committer_name_is_filled_in() {
-    let sandbox = Sandbox::new();
-    // Git writes a Latin-1 name as its own bytes in the sign-off when the commit encoding is
-    // Latin-1, so the buffer holds byte 0xE9 where a UTF-8 name would hold "é".
-    let status = sandbox
-        .command("git")
-        .args(["config", "--local", "user.name"])
-        .arg(OsStr::from_bytes(b"Jos\xe9"))
-        .status()
-        .expect("set the committer name");
-    assert!(status.success());
-    sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
-    sandbox.install();
-    sandbox.stage("a.txt", "change\n");
-
-    let commit = sandbox.commit(&["-s"], true);
-
-    assert!(
-        commit.output.status.success(),
-        "commit failed: {}",
-        String::from_utf8_lossy(&commit.output.stderr)
-    );
-    let sign_off = b"\nSigned-off-by: Jos\xe9 <test@example.invalid>\n";
-    assert!(
-        commit.raw.starts_with(b"Generated subject\n"),
-        "{:?}",
-        commit.raw
-    );
-    assert!(
-        commit
-            .raw
-            .windows(sign_off.len())
-            .any(|window| window == sign_off),
-        "the sign-off must be kept byte for byte: {:?}",
-        commit.raw
-    );
-    assert!(sandbox.provider_started());
-    // Git reads the sign-off as a trailer. Its value is compared as bytes: Git writes it in the
-    // commit's own encoding, which is not UTF-8.
-    let trailer = sandbox
-        .command("git")
-        .args([
-            "log",
-            "-1",
-            "--format=%(trailers:key=Signed-off-by,valueonly)",
-        ])
-        .output()
-        .expect("run git log");
-    assert!(trailer.status.success());
-    assert_eq!(
-        trailer.stdout.trim_ascii_end(),
-        b"Jos\xe9 <test@example.invalid>"
-    );
 }
 
 #[test]
