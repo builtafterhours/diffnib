@@ -929,11 +929,21 @@ fn undecodable_comment_lines_that_are_not_git_author_line_are_kept() {
     let author: &[u8] = b"Jos\xe9 <other@example.invalid>";
     let author_arg = [b"--author=".as_slice(), author].concat();
     let cases: [&[&str]; 3] = [&[], &["-v"], &["-s"]];
-    let changes: [(&str, &[u8], &[u8]); 3] = [
+    let changes: [(&str, &[u8], &[u8]); 5] = [
         (
             "an undecodable comment line that is not the author's",
             b"\n#\n# Author:",
-            b"\n#\n# Caf\xe9 au lait\n# Author:",
+            b"\n#\n# Caf\xe9 au lait\n#\n# Author:",
+        ),
+        (
+            "an undecodable comment line under a bare marker, with another name and the author's email",
+            b"\n#\n# Author:",
+            b"\n#\n# Ren\xe9 <other@example.invalid>\n#\n# Author:",
+        ),
+        (
+            "an undecodable comment line under a bare marker, with a longer name that ends in the author's",
+            b"\n#\n# Author:",
+            b"\n#\n# Dr Jos\xe9 <other@example.invalid>\n#\n# Author:",
         ),
         (
             "an undecodable line that is not a comment",
@@ -978,6 +988,51 @@ fn undecodable_comment_lines_that_are_not_git_author_line_are_kept() {
             assert!(
                 !sandbox.provider_started(),
                 "{args:?} {name}: provider must not run"
+            );
+        }
+    }
+}
+
+#[test]
+fn author_lookalike_chained_above_git_help_text_is_kept_in_a_real_commit() {
+    // A chained hook writes a comment under a bare marker, with another name and the author's email.
+    // With whitespace cleanup Git keeps comments, so the editor must get the buffer exactly as the
+    // chained hook left it, and no provider may run.
+    let author: &[u8] = b"Jos\xe9 <other@example.invalid>";
+    let author_arg = [b"--author=".as_slice(), author].concat();
+    let lookalikes: [&[u8]; 2] = [
+        b"# Ren\xe9 <other@example.invalid>",
+        b"# Dr Jos\xe9 <other@example.invalid>",
+    ];
+    let cases: [&[&str]; 2] = [&[], &["-v"]];
+    for lookalike in lookalikes {
+        for args in cases {
+            let sandbox = Sandbox::new();
+            sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
+            sandbox.set_config("commit.cleanup", "whitespace");
+            sandbox.install();
+            sandbox.stage("a.txt", "change\n");
+            let text = [b"\n#\n".as_slice(), lookalike, b"\n"].concat();
+            sandbox.chain_after(&text);
+            let mut all_args = os_args(args);
+            all_args.push(OsStr::from_bytes(&author_arg));
+
+            let commit = sandbox.commit_os(&all_args, true);
+
+            assert!(
+                commit.output.status.success(),
+                "{args:?} {lookalike:?}: commit failed: {}",
+                String::from_utf8_lossy(&commit.output.stderr)
+            );
+            let before = fs::read(sandbox.path("before-diffnib")).expect("read copy");
+            assert!(before.starts_with(&text), "{args:?} {lookalike:?}");
+            assert_eq!(
+                commit.raw, before,
+                "{args:?} {lookalike:?}: the buffer must not be changed"
+            );
+            assert!(
+                !sandbox.provider_started(),
+                "{args:?} {lookalike:?}: provider must not run"
             );
         }
     }
