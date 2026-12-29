@@ -1567,3 +1567,90 @@ fn broken_stderr_does_not_fail_uninstall() {
         "the hook should be removed even though the message cannot be written"
     );
 }
+
+/// Puts a stand-in Git ahead of the real one in the sandbox's bin directory. Its answer to
+/// `rev-parse --path-format=absolute --git-path NAME` is what Git before 2.31 gives: the option
+/// echoed on a line of its own, then the path relative to the current directory, with exit 0.
+/// Every other call goes to the real Git.
+fn offer_git_before_2_31(sandbox: &Sandbox) {
+    let git = real_git().display().to_string();
+    write_script(
+        &sandbox.bin.join("git"),
+        &format!(
+            "if [ \"$1 $2\" = 'rev-parse --path-format=absolute' ]; then\n  printf '%s\\n' '--path-format=absolute'\n  exec '{git}' rev-parse --git-path \"$4\"\nfi\nexec '{git}' \"$@\"\n"
+        ),
+    );
+}
+
+fn top_level_entries(sandbox: &Sandbox) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(&sandbox.repo)
+        .expect("read repository")
+        .map(|entry| entry.expect("directory entry").file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn install_refuses_git_that_echoes_path_format_absolute() {
+    let sandbox = Sandbox::new();
+    offer_git_before_2_31(&sandbox);
+    let entries = top_level_entries(&sandbox);
+    let config = sandbox.config_bytes();
+
+    let output = sandbox
+        .command(DIFFNIB)
+        .args(["install", "--provider", "claude-code"])
+        .output()
+        .expect("run diffnib install");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "install should fail:\n{stderr}");
+    assert!(
+        stderr.contains("Git 2.31"),
+        "the error should name Git 2.31 as the minimum:\n{stderr}"
+    );
+    assert_eq!(
+        top_level_entries(&sandbox),
+        entries,
+        "a refused install should create nothing in the repository"
+    );
+    assert_eq!(
+        sandbox.config_bytes(),
+        config,
+        "a refused install should not change .git/config"
+    );
+    assert!(!sandbox.hook_path().exists(), "no hook should be installed");
+}
+
+#[test]
+fn uninstall_refuses_git_that_echoes_path_format_absolute() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    let hook = fs::read(sandbox.hook_path()).expect("read installed hook");
+    let entries = top_level_entries(&sandbox);
+    offer_git_before_2_31(&sandbox);
+
+    let output = sandbox
+        .command(DIFFNIB)
+        .arg("uninstall")
+        .output()
+        .expect("run diffnib uninstall");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "uninstall should fail:\n{stderr}");
+    assert!(
+        stderr.contains("Git 2.31"),
+        "the error should name Git 2.31 as the minimum:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read(sandbox.hook_path()).expect("the hook should still exist"),
+        hook,
+        "a refused uninstall should leave the hook's bytes unchanged"
+    );
+    assert_eq!(
+        top_level_entries(&sandbox),
+        entries,
+        "a refused uninstall should change nothing in the repository"
+    );
+}
