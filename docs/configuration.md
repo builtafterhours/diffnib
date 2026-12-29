@@ -381,8 +381,11 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
 ```
 
 - Only empty/comment-only buffers with no Git message source are populated.
-  Explicit `-m`/`-F` messages, templates, merge/squash messages, reused messages,
-  amend and rebase messages are preserved, with no provider call.
+  Comments are recognised with the marker Git uses: `core.commentString`, or
+  `core.commentChar` (whichever is set last; `auto` means `#`). For `commit -v`,
+  only the text above Git's scissors line is checked, and the diff below it is
+  kept as written. Explicit `-m`/`-F` messages, templates, merge/squash messages,
+  reused messages, amend and rebase messages are preserved, with no provider call.
 - Initial commits, deletions, and binary-file summaries work through Git's own
   cached diff. External diff helpers and text conversion drivers are disabled.
   Oversized diffs are automatically abbreviated rather than blocking generation.

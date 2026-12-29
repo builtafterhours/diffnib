@@ -3,6 +3,13 @@ use anyhow::{Context, Result, bail};
 use std::{fs, io::Write, path::Path};
 
 const MARKER: &str = "# Installed by DiffNib v1";
+/// Git's line separating the message from the diff it appends for a verbose commit.
+const SCISSORS: &str = "------------------------ >8 ------------------------";
+
+fn is_scissors(line: &str, comment: &str) -> bool {
+    line.strip_prefix(comment)
+        .is_some_and(|rest| rest.trim() == SCISSORS)
+}
 
 fn managed(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|s| s.lines().nth(1) == Some(MARKER))
@@ -74,10 +81,12 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
     }
     let original = fs::read(path).context("cannot read commit message file")?;
     let text = std::str::from_utf8(&original).context("message file is not UTF-8")?;
-    let comment = git::config("core.commentChar")?.unwrap_or_else(|| "#".into());
+    let comment = git::comment_marker()?;
     // Preserve templates and existing messages; only an empty editor buffer is populated.
+    // For a verbose commit, only the text above the scissors line is the message.
     if text
         .lines()
+        .take_while(|line| !is_scissors(line, &comment))
         .any(|line| !line.trim().is_empty() && !line.starts_with(&comment))
     {
         return Ok(());

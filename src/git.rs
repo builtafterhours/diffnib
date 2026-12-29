@@ -1,7 +1,12 @@
 use anyhow::{Context, Result, bail};
 use std::{collections::HashMap, path::PathBuf, process::Command, sync::OnceLock};
 
-static CONFIG: OnceLock<std::result::Result<HashMap<String, String>, String>> = OnceLock::new();
+struct Config {
+    values: HashMap<String, String>,
+    comment: String,
+}
+
+static CONFIG: OnceLock<std::result::Result<Config, String>> = OnceLock::new();
 
 pub fn output(args: &[&str]) -> Result<String> {
     let output = Command::new("git")
@@ -19,14 +24,23 @@ pub fn output(args: &[&str]) -> Result<String> {
 }
 
 pub fn config(key: &str) -> Result<Option<String>> {
-    let values = CONFIG
-        .get_or_init(|| load_config().map_err(|error| error.to_string()))
-        .as_ref()
-        .map_err(|message| anyhow::anyhow!("{message}"))?;
-    Ok(values.get(&key.to_ascii_lowercase()).cloned())
+    Ok(snapshot()?.values.get(&key.to_ascii_lowercase()).cloned())
 }
 
-fn load_config() -> Result<HashMap<String, String>> {
+/// The marker Git puts before its own comment lines, resolved as Git resolves it: the later of
+/// core.commentString and core.commentChar wins, and an empty value or "auto" means "#".
+pub fn comment_marker() -> Result<String> {
+    Ok(snapshot()?.comment.clone())
+}
+
+fn snapshot() -> Result<&'static Config> {
+    CONFIG
+        .get_or_init(|| load_config().map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(|message| anyhow::anyhow!("{message}"))
+}
+
+fn load_config() -> Result<Config> {
     // Let Git resolve scopes/includes/command overrides, then reuse one snapshot.
     let result = Command::new("git")
         .args([
@@ -36,21 +50,30 @@ fn load_config() -> Result<HashMap<String, String>> {
             "^(diffnib\\.|core\\.(commentchar|commentstring)$)",
         ])
         .output()?;
-    if result.status.code() == Some(1) {
-        return Ok(HashMap::new());
-    }
-    if !result.status.success() {
-        bail!("cannot read DiffNib Git configuration");
-    }
-    let output = String::from_utf8(result.stdout).context("Git config is not UTF-8")?;
     let mut values = HashMap::new();
-    for record in output.split_terminator('\0') {
-        // NUL separates records; only the first newline separates key from value.
-        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
-        // Last occurrence wins, matching `git config --get` for scalar values.
-        values.insert(key.to_ascii_lowercase(), value.trim_end().to_owned());
+    // Git reads its records in order and the last comment setting wins, so keep the same order.
+    let mut comment = None;
+    if result.status.code() != Some(1) {
+        if !result.status.success() {
+            bail!("cannot read DiffNib Git configuration");
+        }
+        let output = String::from_utf8(result.stdout).context("Git config is not UTF-8")?;
+        for record in output.split_terminator('\0') {
+            // NUL separates records; only the first newline separates key from value.
+            let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+            let key = key.to_ascii_lowercase();
+            let value = value.trim_end().to_owned();
+            if matches!(key.as_str(), "core.commentchar" | "core.commentstring") {
+                comment = Some(value.clone());
+            }
+            // Last occurrence wins, matching `git config --get` for scalar values.
+            values.insert(key, value);
+        }
     }
-    Ok(values)
+    let comment = comment
+        .filter(|value| !value.is_empty() && value != "auto")
+        .unwrap_or_else(|| "#".into());
+    Ok(Config { values, comment })
 }
 
 pub fn path(name: &str) -> Result<PathBuf> {
