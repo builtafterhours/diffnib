@@ -1,10 +1,32 @@
 use crate::git;
 use anyhow::{Context, Result, bail};
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde_json::json;
 
 const DEFAULT_TICKET_PATTERN: &str = r"[A-Z][A-Z0-9]*-[0-9]+";
 const COMMON_TICKET_PATTERNS: &str = r"[A-Z][A-Z0-9]*-[0-9]+|#[0-9]+";
+/// Names of technical standards that the built-in patterns match but that are not tickets. A name
+/// is exempt only when a whole match equals it, so SHA-2561 and MYUTF-8 are still tickets.
+const STANDARD_NAMES: [&str; 6] = ["UTF-8", "UTF-16", "SHA-1", "SHA-256", "SHA-512", "ISO-8601"];
+
+/// Whether a match of a ticket pattern is a ticket. `builtin` is true for DiffNib's own patterns,
+/// which exempt STANDARD_NAMES; a pattern the user configured counts every match.
+fn is_ticket(matched: &str, builtin: bool) -> bool {
+    !(builtin && STANDARD_NAMES.contains(&matched))
+}
+
+/// Masks each ticket match of `pattern` in `text`, leaving standard names as written.
+fn mask_tickets(pattern: &Regex, text: &str, builtin: bool) -> String {
+    pattern
+        .replace_all(text, |caps: &Captures| {
+            if is_ticket(&caps[0], builtin) {
+                "[ticket]".to_owned()
+            } else {
+                caps[0].to_owned()
+            }
+        })
+        .into_owned()
+}
 
 pub struct Rules {
     recent_commits: usize,
@@ -13,6 +35,8 @@ pub struct Rules {
     body: String,
     instructions: String,
     ticket_pattern: Regex,
+    /// Whether `ticket_pattern` is the built-in default, so standard names are exempt from it.
+    ticket_pattern_builtin: bool,
     standard_ticket_pattern: Regex,
     ticket: Option<String>,
     ticket_format: String,
@@ -46,8 +70,9 @@ impl Rules {
         if instructions.len() > 8000 {
             bail!("diffnib.rules must be at most 8000 bytes");
         }
-        let pattern =
-            git::config("diffnib.ticketPattern")?.unwrap_or_else(|| DEFAULT_TICKET_PATTERN.into());
+        let configured_pattern = git::config("diffnib.ticketPattern")?;
+        let ticket_pattern_builtin = configured_pattern.is_none();
+        let pattern = configured_pattern.unwrap_or_else(|| DEFAULT_TICKET_PATTERN.into());
         let ticket_pattern = Regex::new(&pattern).context("invalid diffnib.ticketPattern regex")?;
         if ticket_pattern.is_match("") {
             bail!("diffnib.ticketPattern must not match an empty string");
@@ -77,6 +102,7 @@ impl Rules {
                 let mut tickets: Vec<&str> = ticket_pattern
                     .find_iter(&branch)
                     .map(|m| m.as_str())
+                    .filter(|ticket| is_ticket(ticket, ticket_pattern_builtin))
                     .collect();
                 if tickets.iter().any(|ticket| {
                     ticket.is_empty()
@@ -122,6 +148,7 @@ impl Rules {
             body,
             instructions,
             ticket_pattern,
+            ticket_pattern_builtin,
             standard_ticket_pattern: Regex::new(COMMON_TICKET_PATTERNS)?,
             ticket,
             ticket_format,
@@ -152,12 +179,8 @@ impl Rules {
         let examples: Vec<String> = git::recent_messages(self.recent_commits)?
             .into_iter()
             .map(|message| {
-                let masked = self
-                    .standard_ticket_pattern
-                    .replace_all(&message, "[ticket]");
-                self.ticket_pattern
-                    .replace_all(&masked, "[ticket]")
-                    .into_owned()
+                let masked = mask_tickets(&self.standard_ticket_pattern, &message, true);
+                mask_tickets(&self.ticket_pattern, &masked, self.ticket_pattern_builtin)
             })
             .collect();
         let context = json!({
@@ -192,8 +215,23 @@ impl Rules {
     }
 
     fn reject_tickets(&self, text: &str) -> Result<()> {
-        if self.ticket_pattern.is_match(text)
-            || self.standard_ticket_pattern.is_match(text)
+        // Every match counts, not just the first: an exempt name must not hide a later ticket.
+        let configured_match = self
+            .ticket_pattern
+            .find_iter(text)
+            .any(|m| is_ticket(m.as_str(), self.ticket_pattern_builtin));
+        let common_match = self
+            .standard_ticket_pattern
+            .find_iter(text)
+            .any(|m| is_ticket(m.as_str(), true));
+        // The selected ticket may be a standard name, so it is checked as text as well.
+        let selected = self
+            .ticket
+            .as_deref()
+            .is_some_and(|ticket| text.contains(ticket));
+        if configured_match
+            || common_match
+            || selected
             || text.contains("[ticket]")
             || text.contains("{ticket}")
         {

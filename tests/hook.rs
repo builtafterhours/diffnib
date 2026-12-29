@@ -28,6 +28,8 @@ struct Sandbox {
     repo: PathBuf,
     capture: PathBuf,
     provider_marker: PathBuf,
+    provider_reply: PathBuf,
+    provider_prompt: PathBuf,
     root: PathBuf,
 }
 
@@ -58,12 +60,18 @@ impl Sandbox {
         fs::write(&gitconfig, "").expect("empty global Git config");
         let capture = root.join("captured-message");
         let provider_marker = root.join("provider-started");
-        // Stand-in provider: records that it ran, reads the prompt and answers with a fixed result.
+        let provider_reply = root.join("provider-reply");
+        let provider_prompt = root.join("provider-prompt");
+        fs::write(&provider_reply, PROVIDER_JSON).expect("default provider reply");
+        // Stand-in provider: records the prompt and that it ran, then answers with the reply file,
+        // which tests replace through `provider_replies`.
         write_script(
             &bin.join("claude"),
             &format!(
-                "cat >/dev/null\n: > '{}'\nprintf '%s' '{PROVIDER_JSON}'\n",
-                provider_marker.display()
+                "cat > '{}'\n: > '{}'\ncat '{}'\n",
+                provider_prompt.display(),
+                provider_marker.display(),
+                provider_reply.display()
             ),
         );
         // Stand-in editor: keeps the buffer Git opened it with and leaves the message unchanged.
@@ -79,6 +87,8 @@ impl Sandbox {
             repo,
             capture,
             provider_marker,
+            provider_reply,
+            provider_prompt,
             root,
         };
         sandbox.git(&["init", "-q", "--template="]);
@@ -195,6 +205,25 @@ impl Sandbox {
             String::from_utf8_lossy(&commit.output.stderr)
         );
         commit.buffer
+    }
+
+    /// Makes the stand-in provider answer the next generation with `text`.
+    fn provider_replies(&self, text: &str) {
+        let reply = serde_json::json!({"is_error": false, "subtype": "success", "result": text});
+        fs::write(&self.provider_reply, reply.to_string()).expect("write provider reply");
+    }
+
+    /// The prompt the stand-in provider was last sent.
+    fn provider_prompt(&self) -> String {
+        fs::read_to_string(&self.provider_prompt).expect("the provider was sent a prompt")
+    }
+
+    /// Runs `diffnib generate` on the staged change, with the stand-in provider's reply.
+    fn generate(&self) -> Output {
+        self.command(DIFFNIB)
+            .arg("generate")
+            .output()
+            .expect("run diffnib generate")
     }
 
     /// Runs the hook on a prepared message file, as Git does, without a source argument.
@@ -595,4 +624,119 @@ fn sandbox_ignores_git_settings_from_the_environment() {
     assert_eq!(fs::read_to_string(&hook).expect("read hook"), sentinel);
     let entries = fs::read_dir(outside.path()).expect("list directory");
     assert_eq!(entries.count(), 1, "nothing else may be written there");
+}
+
+/// The message `diffnib generate` printed; asserts that it succeeded.
+fn printed_message(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "generate failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout.clone()).expect("generated message is UTF-8")
+}
+
+/// Asserts that `diffnib generate` refused the provider's text as containing a ticket reference.
+fn assert_ticket_rejected(output: &Output, reply: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{reply:?} should be rejected");
+    assert!(
+        stderr.contains("generated text or ticket format contains a ticket reference"),
+        "{reply:?} should be rejected as a ticket reference:\n{stderr}"
+    );
+}
+
+#[test]
+fn standard_names_in_generated_text_are_not_tickets() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("a.txt", "change\n");
+    let reply = "Parse UTF-8 and SHA-256 input with ISO-8601 dates";
+    sandbox.provider_replies(reply);
+    assert_eq!(printed_message(&sandbox.generate()), format!("{reply}\n"));
+
+    // A configured pattern does not stop the built-in names being accepted in the text.
+    sandbox.set_config("diffnib.ticketPattern", "PROJ-[0-9]+");
+    sandbox.provider_replies("Handle UTF-8 input");
+    assert_eq!(printed_message(&sandbox.generate()), "Handle UTF-8 input\n");
+}
+
+#[test]
+fn standard_name_branch_gets_no_ticket_prefix() {
+    let sandbox = Sandbox::new();
+    sandbox.git(&["checkout", "-q", "-b", "fix/UTF-8-parsing"]);
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies("Parse input");
+    assert_eq!(printed_message(&sandbox.generate()), "Parse input\n");
+
+    sandbox.git(&["checkout", "-q", "-b", "fix/ABC-123-UTF-8-parsing"]);
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        "ABC-123: Parse input\n"
+    );
+}
+
+#[test]
+fn generated_ticket_references_are_still_rejected() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("a.txt", "change\n");
+    // Each reply has a ticket-like match that is not a standard name, in various positions.
+    let replies = [
+        "Fix ABC-123",
+        "Fix #123",
+        "Fix SHA-2561",
+        "Fix MYUTF-8 parsing",
+        "Handle UTF-8 for ABC-123",
+        "Handle ABC-123 and UTF-8",
+    ];
+    for reply in replies {
+        sandbox.provider_replies(reply);
+        assert_ticket_rejected(&sandbox.generate(), reply);
+    }
+}
+
+#[test]
+fn explicit_ticket_settings_win_over_standard_names() {
+    // A pattern the user sets selects a standard name as the ticket, with no exemption.
+    let sandbox = Sandbox::new();
+    sandbox.git(&["checkout", "-q", "-b", "fix/UTF-8-parsing"]);
+    sandbox.set_config("diffnib.ticketPattern", "UTF-[0-9]+");
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies("Parse input");
+    assert_eq!(printed_message(&sandbox.generate()), "UTF-8: Parse input\n");
+    sandbox.provider_replies("Handle UTF-8 input");
+    assert_ticket_rejected(&sandbox.generate(), "Handle UTF-8 input");
+
+    // Setting the default pattern explicitly is still the user's choice: no exemption.
+    let sandbox = Sandbox::new();
+    sandbox.git(&["checkout", "-q", "-b", "fix/UTF-8-parsing"]);
+    sandbox.set_config("diffnib.ticketPattern", "[A-Z][A-Z0-9]*-[0-9]+");
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies("Parse input");
+    assert_eq!(printed_message(&sandbox.generate()), "UTF-8: Parse input\n");
+
+    // diffnib.ticket may name a standard name, which then must not also appear in the text.
+    let sandbox = Sandbox::new();
+    sandbox.set_config("diffnib.ticket", "UTF-8");
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies("Parse input");
+    assert_eq!(printed_message(&sandbox.generate()), "UTF-8: Parse input\n");
+    sandbox.provider_replies("Handle UTF-8 input");
+    assert_ticket_rejected(&sandbox.generate(), "Handle UTF-8 input");
+}
+
+#[test]
+fn recent_messages_hide_tickets_but_not_standard_names() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("b.txt", "earlier\n");
+    sandbox.git(&["commit", "-q", "-m", "Fix UTF-8 for ABC-123"]);
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies("Parse input");
+    printed_message(&sandbox.generate());
+
+    let prompt = sandbox.provider_prompt();
+    assert!(
+        prompt.contains("Fix UTF-8 for [ticket]"),
+        "recent messages should keep standard names and mask tickets:\n{prompt}"
+    );
+    assert!(!prompt.contains("ABC-123"), "{prompt}");
 }

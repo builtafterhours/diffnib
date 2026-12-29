@@ -487,9 +487,27 @@ multiple distinct IDs cause generation to fail unless `diffnib.ticket` selects o
 explicitly. Invalid regexes and missing required tickets fail before a model call.
 When using a custom pattern, update or remove any old explicit ticket override too.
 
+Names of well-known technical standards look like tickets under the built-in
+patterns, so DiffNib does not treat these six names as tickets:
+
+- `UTF-8`, `UTF-16`, `SHA-1`, `SHA-256`, `SHA-512` and `ISO-8601`
+
+A name is exempt only under the built-in patterns, and only when a whole match equals
+it. So `fix/UTF-8-parsing` gets no prefix, while `fix/ABC-123-UTF-8-parsing` gets
+`ABC-123`, and `SHA-2561` or `MYUTF-8` remain tickets. The exemption applies to branch
+detection, generated text, and the recent messages shown to the model.
+
+Explicit configuration wins. A `diffnib.ticketPattern` you set is applied with no
+exemption, even when it equals the default pattern, so `ticketPattern=UTF-[0-9]+`
+makes `fix/UTF-8-parsing` produce `UTF-8: `. Generated text is still checked against
+the built-in pattern with the exemption: a message naming `UTF-8` passes under
+`ticketPattern=PROJ-[0-9]+` but is rejected under `ticketPattern=UTF-[0-9]+`.
+An explicit `diffnib.ticket` may name a standard name, such as `diffnib.ticket=UTF-8`
+under the default pattern, but generated text must not repeat the selected ticket.
+
 The model is instructed to omit all ticket IDs. Generated text containing matches
-of the configured pattern, the standard uppercase ticket pattern, or `#123`-style
-issue references is rejected rather than accepted or silently rewritten. Only the branch-derived or
+of the configured pattern, the standard uppercase ticket pattern (except the names
+above), or `#123`-style issue references is rejected rather than accepted or silently rewritten. Only the branch-derived or
 explicitly configured ID is inserted, using the configured format. Literal format
 text cannot supply another recognized ticket. Formats are ignored when no ticket
 exists; the total subject-length limit includes the inserted ticket and punctuation.
