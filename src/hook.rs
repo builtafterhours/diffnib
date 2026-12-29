@@ -34,8 +34,9 @@ fn is_comment_line(line: &[u8], comment: &str) -> bool {
 /// Whether an undecodable line is Git's own author line: the comment marker, one space, a label of
 /// UTF-8 text, then the author's identity byte for byte to the end of the line. The label's words
 /// are not compared, because Git translates them. Git's label ends with a colon, or a full-width
-/// colon in its Chinese translations, and then the spaces that line the name up. Without that, a
-/// longer name ending in the author's, such as "Dr Jos\xe9", would leave the label "Dr " and pass.
+/// colon in its Chinese translations, and then only spaces, at least one, that line the name up.
+/// Without the colon, a longer name ending in the author's, such as "Dr Jos\xe9", would leave the
+/// label "Dr " and pass. A tab after the colon is not Git's.
 fn is_author_line(line: &[u8], comment: &str, identity: &[u8]) -> bool {
     let Some(rest) = line
         .strip_prefix(comment.as_bytes())
@@ -46,10 +47,11 @@ fn is_author_line(line: &[u8], comment: &str, identity: &[u8]) -> bool {
     let Some(label) = rest.strip_suffix(identity) else {
         return false;
     };
-    let words = label.trim_ascii_end();
-    words.len() < label.len()
-        && (words.ends_with(b":") || words.ends_with("\u{ff1a}".as_bytes()))
-        && std::str::from_utf8(label).is_ok()
+    let Ok(label) = std::str::from_utf8(label) else {
+        return false;
+    };
+    let words = label.trim_end_matches(' ');
+    words.len() < label.len() && words.ends_with([':', '\u{ff1a}'])
 }
 
 /// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it

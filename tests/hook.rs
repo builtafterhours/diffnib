@@ -1029,14 +1029,21 @@ fn author_line_with_full_width_colon_label_fills_message() {
 
 #[test]
 fn author_lookalike_chained_above_git_help_text_is_kept_in_a_real_commit() {
-    // A chained hook writes a comment under a bare marker, with another name and the author's email.
+    // A chained hook writes a comment under a bare marker: another name with the author's email, or
+    // the author's exact identity after a colon but not separated from it by spaces alone, as Git does.
     // With whitespace cleanup Git keeps comments, so the editor must get the buffer exactly as the
     // chained hook left it, and no provider may run.
     let author: &[u8] = b"Jos\xe9 <other@example.invalid>";
     let author_arg = [b"--author=".as_slice(), author].concat();
-    let lookalikes: [&[u8]; 2] = [
+    let lookalikes: [&[u8]; 7] = [
         b"# Ren\xe9 <other@example.invalid>",
         b"# Dr Jos\xe9 <other@example.invalid>",
+        b"# Reviewed by:Jos\xe9 <other@example.invalid>",
+        b"# Reviewed by:\tJos\xe9 <other@example.invalid>",
+        b"# Reviewed by: \tJos\xe9 <other@example.invalid>",
+        b"# Reviewed by:\t Jos\xe9 <other@example.invalid>",
+        // The same tab after a full-width colon, U+FF1A.
+        b"# Reviewed by\xef\xbc\x9a\tJos\xe9 <other@example.invalid>",
     ];
     let cases: [&[&str]; 2] = [&[], &["-v"]];
     for lookalike in lookalikes {
