@@ -1,5 +1,6 @@
 use crate::{Provider, Settings, generate, git};
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use std::{fs, io::Write, path::Path};
 
 const MARKER: &str = "# Installed by DiffNib v1";
@@ -55,7 +56,39 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Warns when the effective provider needs a model and none is set. It never fails the install: if
+/// the settings cannot be read or name an unknown provider, it stays silent.
+fn warn_missing_model() {
+    let Ok(configured) = git::config("diffnib.provider") else {
+        return;
+    };
+    let provider = match configured {
+        Some(name) => match Provider::from_str(&name, false) {
+            Ok(provider) => provider,
+            Err(_) => return,
+        },
+        None => Provider::ClaudeCode,
+    };
+    if !provider.needs_model() {
+        return;
+    }
+    let Ok(model) = git::config("diffnib.model") else {
+        return;
+    };
+    if model.is_some_and(|model| !model.trim().is_empty()) {
+        return;
+    }
+    eprintln!(
+        "diffnib: {} needs a model; set one with git config --local diffnib.model MODEL",
+        provider.name()
+    );
+}
+
 pub fn install(provider: Option<Provider>, model: Option<&str>) -> Result<()> {
+    // Checked first, so a refused install changes nothing: no hook, no directory, no configuration.
+    if model.is_some_and(|model| model.trim().is_empty()) {
+        bail!("model cannot be empty");
+    }
     git::output(&["rev-parse", "--show-toplevel"])?;
     let path = git::path("hooks/prepare-commit-msg")?;
     check_existing(&path)?;
@@ -88,6 +121,7 @@ pub fn install(provider: Option<Provider>, model: Option<&str>) -> Result<()> {
         git::output(&["config", "--local", "diffnib.model", model])?;
     }
     eprintln!("diffnib: installed {}", path.display());
+    warn_missing_model();
     Ok(())
 }
 
