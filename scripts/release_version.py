@@ -32,14 +32,39 @@ def next_version(tags, bump="next"):
     return f"{major}.{minor + 1}.0" if patch >= 9 else f"{major}.{minor}.{patch + 1}"
 
 
+def newer(tags):
+    """The latest release tag when HEAD does not contain its commit, otherwise None."""
+    current = latest(tags)
+    if current is None:
+        return None
+    check = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", f"refs/tags/{current}", "HEAD"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    if check.returncode == 0:
+        return None
+    if check.returncode == 1:
+        return current
+    # Any other status means Git could not compare, so nothing may be published.
+    raise SystemExit(f"cannot compare HEAD with {current}: {check.stderr.strip()}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("latest")
+    commands.add_parser("newer")
     after = commands.add_parser("next")
     after.add_argument("--bump", choices=["next", "major"], default="next")
     args = parser.parse_args()
-    print((latest(git_tags()) or "") if args.command == "latest" else next_version(git_tags(), args.bump))
+    if args.command == "latest":
+        print(latest(git_tags()) or "")
+    elif args.command == "newer":
+        tag = newer(git_tags())
+        if tag is not None:
+            print(tag)
+    else:
+        print(next_version(git_tags(), args.bump))
 
 
 if __name__ == "__main__":
