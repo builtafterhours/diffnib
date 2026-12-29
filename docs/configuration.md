@@ -394,8 +394,9 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
   `core.commentChar` or `core.commentString` (Git 2.45 and later). When the marker
   holds a letter or digit, such as `core.commentChar=S`, a line is a comment only if
   the marker is followed by a space, a tab or nothing; so a `Signed-off-by:` line is
-  text, not a comment. If such a marker also holds a colon, such as `Signed-off-by:`,
-  Git's comments cannot be told from trailers, so a buffer with comments is left alone.
+  text, not a comment. If such a marker also holds a colon, such as `NB:` or `Signed-off-by:`,
+  Git's comments cannot be told from trailers, so DiffNib leaves any buffer with
+  comments alone: ordinary commits are not filled in either.
   Other markers count any line that begins with them. For `commit -v`,
   only the text above Git's footer is checked, and the footer is kept as written:
   it is a scissors line with a comment directly after it, in a buffer whose first
