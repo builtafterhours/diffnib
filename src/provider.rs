@@ -276,17 +276,11 @@ fn content_text(content: &Value, kind: &str) -> Result<String> {
 /// a bare name does not find, so it is looked up here; elsewhere the bare name is used as before.
 fn cli_program(settings: &Settings, name: &str) -> Result<PathBuf> {
     if cfg!(windows) {
-        // Where Windows looks for a bare name before PATH: beside DiffNib, then the system.
-        let mut native = Vec::new();
-        if let Ok(diffnib) = std::env::current_exe() {
-            native.extend(diffnib.parent().map(Path::to_path_buf));
-        }
-        if let Some(system_root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
-            native.extend([system_root.join("System32"), system_root]);
-        }
+        let diffnib = std::env::current_exe().ok();
+        let beside = diffnib.as_deref().and_then(Path::parent);
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path: Vec<PathBuf> = std::env::split_paths(&path).collect();
-        return windows_program(settings, name, &native, &path);
+        return windows_program(settings, name, beside, &path);
     }
     Ok(name.into())
 }
@@ -296,25 +290,26 @@ fn cli_program(settings: &Settings, name: &str) -> Result<PathBuf> {
 fn windows_program(
     settings: &Settings,
     name: &str,
-    native: &[PathBuf],
+    beside: Option<&Path>,
     path: &[PathBuf],
 ) -> Result<PathBuf> {
-    find_windows_program(name, native, path)
+    find_windows_program(name, beside, path)
         .context("program not found")
         .with_context(|| cannot_start(settings))
 }
 
-/// Looks for `NAME.exe` in the native directories and then along PATH, so a CLI that starts today
-/// is still the one started, and only then for `NAME.cmd` along PATH. Only regular files in absolute
-/// directories count: a relative or empty PATH entry could name a file in the working tree.
-fn find_windows_program(name: &str, native: &[PathBuf], path: &[PathBuf]) -> Option<PathBuf> {
-    let find = |directory: &PathBuf, extension: &str| {
+/// Looks for `NAME.exe` in `beside`, DiffNib's own directory, where Rust also looks for a bare name
+/// before PATH; then for `NAME.exe` along PATH, and only then for `NAME.cmd` along PATH. Only regular
+/// files in absolute directories count: a relative or empty PATH entry could name a file in the
+/// working tree.
+fn find_windows_program(name: &str, beside: Option<&Path>, path: &[PathBuf]) -> Option<PathBuf> {
+    let find = |directory: &Path, extension: &str| {
         let candidate = directory.join(format!("{name}.{extension}"));
         (directory.is_absolute() && candidate.is_file()).then_some(candidate)
     };
-    native
-        .iter()
-        .chain(path)
+    beside
+        .into_iter()
+        .chain(path.iter().map(PathBuf::as_path))
         .find_map(|directory| find(directory, "exe"))
         .or_else(|| path.iter().find_map(|directory| find(directory, "cmd")))
 }
@@ -394,7 +389,7 @@ mod tests {
     fn cmd_alone_is_found() {
         let directory = directory_with(&["codex.cmd"]);
         assert_eq!(
-            find_windows_program("codex", &[], &[directory.path().to_path_buf()]),
+            find_windows_program("codex", None, &[directory.path().to_path_buf()]),
             Some(directory.path().join("codex.cmd"))
         );
     }
@@ -403,7 +398,7 @@ mod tests {
     fn exe_is_preferred_to_cmd_in_the_same_directory() {
         let directory = directory_with(&["codex.exe", "codex.cmd"]);
         assert_eq!(
-            find_windows_program("codex", &[], &[directory.path().to_path_buf()]),
+            find_windows_program("codex", None, &[directory.path().to_path_buf()]),
             Some(directory.path().join("codex.exe"))
         );
     }
@@ -417,7 +412,7 @@ mod tests {
             exe_later.path().to_path_buf(),
         ];
         assert_eq!(
-            find_windows_program("codex", &[], &directories),
+            find_windows_program("codex", None, &directories),
             Some(exe_later.path().join("codex.exe"))
         );
     }
@@ -435,11 +430,11 @@ mod tests {
             absolute.path().to_path_buf(),
         ];
         assert_eq!(
-            find_windows_program("codex", &[], &directories),
+            find_windows_program("codex", None, &directories),
             Some(absolute.path().join("codex.cmd"))
         );
         assert_eq!(
-            find_windows_program("codex", &[], &[PathBuf::new(), relative]),
+            find_windows_program("codex", None, &[PathBuf::new(), relative]),
             None
         );
     }
@@ -454,7 +449,7 @@ mod tests {
             cmd.path().to_path_buf(),
         ];
         assert_eq!(
-            find_windows_program("codex", &[], &directories),
+            find_windows_program("codex", None, &directories),
             Some(cmd.path().join("codex.cmd"))
         );
     }
@@ -463,24 +458,20 @@ mod tests {
     fn nothing_found_returns_none() {
         let empty = directory_with(&["codex-helper.cmd"]);
         assert_eq!(
-            find_windows_program("codex", &[], &[empty.path().to_path_buf()]),
+            find_windows_program("codex", None, &[empty.path().to_path_buf()]),
             None
         );
     }
 
     #[test]
-    fn native_exe_is_preferred_to_exe_and_cmd_on_path() {
-        let native = directory_with(&["codex.exe"]);
+    fn exe_beside_diffnib_is_preferred_to_exe_and_cmd_on_path() {
+        let beside = directory_with(&["codex.exe"]);
         let on_path = directory_with(&["codex.exe", "codex.cmd"]);
         let cmd_only = directory_with(&["codex.cmd"]);
         for path in [&on_path, &cmd_only] {
             assert_eq!(
-                find_windows_program(
-                    "codex",
-                    &[native.path().to_path_buf()],
-                    &[path.path().to_path_buf()]
-                ),
-                Some(native.path().join("codex.exe"))
+                find_windows_program("codex", Some(beside.path()), &[path.path().to_path_buf()]),
+                Some(beside.path().join("codex.exe"))
             );
         }
     }
@@ -498,7 +489,7 @@ mod tests {
                 timeout: Duration::from_secs(1),
                 max_diff_bytes: 1,
             };
-            let error = windows_program(&settings, name, &[], &[PathBuf::new(), relative.clone()])
+            let error = windows_program(&settings, name, None, &[PathBuf::new(), relative.clone()])
                 .expect_err("a program in the working tree must not be started");
             assert_eq!(
                 format!("{error:#}"),
