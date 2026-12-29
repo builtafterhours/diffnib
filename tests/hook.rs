@@ -308,6 +308,37 @@ fn verbose_commit_fills_message_and_keeps_git_diff_as_written() {
 }
 
 #[test]
+fn verbose_commit_fills_message_when_the_diff_starts_with_a_submodule() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    // The repository serves as its own submodule; Git needs leave to clone from a local path.
+    let source = sandbox.repo.to_str().expect("UTF-8 path");
+    let allow = "protocol.file.allow=always";
+    sandbox.git(&["-c", allow, "submodule", "--quiet", "add", source, "a-sub"]);
+    sandbox.git(&["commit", "-q", "-m", "Add submodule"]);
+    let (name, email) = ("user.name=DiffNib Test", "user.email=test@example.invalid");
+    let next = ["commit", "-q", "--allow-empty", "-m", "Next"];
+    sandbox.git(&[&["-C", "a-sub", "-c", name, "-c", email], &next[..]].concat());
+    sandbox.git(&["add", "a-sub"]);
+    sandbox.stage("b.txt", "change\n");
+    sandbox.set_config("diff.submodule", "log");
+    let reference = sandbox.commit(&["-v"], false).buffer;
+    let first = from_scissors(&reference)
+        .lines()
+        .find(|line| !line.starts_with('#'));
+    assert!(
+        first.is_some_and(|line| line.starts_with("Submodule a-sub ")),
+        "{reference}"
+    );
+
+    let buffer = sandbox.assert_committed(&["-v"]);
+
+    assert_message_above_help(&buffer, "#");
+    assert_eq!(from_scissors(&buffer), from_scissors(&reference));
+    assert_eq!(sandbox.last_subject(), GENERATED);
+}
+
+#[test]
 fn commit_verbose_config_gives_hook_the_same_verbose_buffer() {
     let sandbox = Sandbox::new();
     sandbox.install();
@@ -398,34 +429,51 @@ fn user_text_above_git_text_is_kept_and_provider_not_started() {
 
 #[test]
 fn text_git_would_commit_is_kept_when_a_chained_hook_writes_it() {
-    // Each case: the cleanup mode, what the chained hook writes, and the subject in it.
-    let cases = [
+    let diff_subject = "diff --no-index should preserve a user subject";
+    // Each case: the cleanup mode, commit arguments, what the chained hook writes above the
+    // subject, and the subject.
+    let cases: [(&str, &[&str], String, &str); 6] = [
         (
             "strip",
-            format!("// {SCISSORS}\nUser-written subject\n"),
+            &[],
+            format!("// {SCISSORS}\n"),
             "User-written subject",
         ),
+        ("strip", &[], format!("// {SCISSORS}\n"), diff_subject),
+        // An empty first line, as in Git's own buffer, but no guidance after the scissors line.
+        ("strip", &[], format!("\n// {SCISSORS}\n"), diff_subject),
+        // A comment after the scissors line, but no empty first line.
         (
-            "whitespace",
-            "// User-written subject\n".to_owned(),
-            "// User-written subject",
+            "strip",
+            &[],
+            format!("// {SCISSORS}\n// Note\n"),
+            diff_subject,
         ),
+        // Not Git's scissors line: the space after the marker is missing.
+        (
+            "strip",
+            &["-v"],
+            format!("//{SCISSORS}\n"),
+            "User-written subject",
+        ),
+        ("whitespace", &[], String::new(), "// User-written subject"),
     ];
-    for (cleanup, text, subject) in cases {
+    for (cleanup, commit_args, above, subject) in cases {
+        let text = format!("{above}{subject}\n");
         let sandbox = Sandbox::new();
         sandbox.set_config("core.commentString", "//");
         sandbox.set_config("commit.cleanup", cleanup);
         sandbox.stage("a.txt", "change\n");
         sandbox.chain_after(&text);
 
-        let buffer = sandbox.assert_committed(&[]);
+        let buffer = sandbox.assert_committed(commit_args);
 
         let before = fs::read_to_string(sandbox.path("before-diffnib")).expect("read copy");
-        assert!(before.starts_with(&text), "{cleanup}: {before}");
-        assert_eq!(buffer, before, "{cleanup}: user text must not be changed");
-        assert!(!sandbox.provider_started(), "{cleanup}: provider ran");
+        assert!(before.starts_with(&text), "{text:?}: {before}");
+        assert_eq!(buffer, before, "{text:?}: user text must not be changed");
+        assert!(!sandbox.provider_started(), "{text:?}: provider ran");
         let message = sandbox.git(&["log", "-1", "--format=%B"]);
-        assert!(message.contains(subject), "{cleanup}: {message}");
+        assert!(message.contains(subject), "{text:?}: {message}");
     }
 }
 

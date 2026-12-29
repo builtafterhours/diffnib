@@ -383,12 +383,17 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
 - Only empty/comment-only buffers with no Git message source are populated.
   Comments are recognised with the marker the installed Git uses, from
   `core.commentChar` or `core.commentString` (Git 2.45 and later). For `commit -v`,
-  only the text above Git's scissors line is checked, and the diff below it is
-  kept as written. When `commit.cleanup` keeps comment lines (`whitespace`,
-  `verbatim` or `scissors`), a buffer that starts with one is left alone.
-  Two limits: Git does not tell the hook about a `--cleanup` option on the command
-  line, and comment lines placed after Git's leading blank line look like Git's
-  own help text, so neither stops generation. Explicit `-m`/`-F` messages, templates, merge/squash messages,
+  only the text above Git's footer is checked, and the footer is kept as written:
+  it is a scissors line with a comment directly after it, in a buffer whose first
+  line is blank. When `commit.cleanup` keeps comment lines (`whitespace`,
+  `verbatim` or `scissors`), only a buffer that is empty or starts with a blank
+  line is populated.
+  Limits: only the `commit.cleanup` setting counts, because Git does not tell the
+  hook about `--cleanup` on the command line. Text another hook places after a
+  leading blank line, in the form of Git's comments or footer, cannot be told from
+  Git's. In a verbose commit, a comment line another hook puts above Git's text
+  stops generation.
+  Explicit `-m`/`-F` messages, templates, merge/squash messages,
   reused messages, amend and rebase messages are preserved, with no provider call.
 - Initial commits, deletions, and binary-file summaries work through Git's own
   cached diff. External diff helpers and text conversion drivers are disabled.

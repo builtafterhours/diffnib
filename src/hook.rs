@@ -16,26 +16,23 @@ fn is_scissors(line: &str, comment: &str) -> bool {
 /// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it
 /// does not, so the user's text is left alone.
 fn is_empty_message(text: &str, comment: &str, cleanup: Option<&str>) -> bool {
+    let starts_blank = text.starts_with('\n');
     // Other cleanup modes keep marker lines in the commit, so one at the top may be the user's
     // subject. Git starts its own text with an empty line.
     let strips_comments = matches!(cleanup, None | Some("default" | "strip"));
-    if !strips_comments && !text.is_empty() && !text.starts_with('\n') {
+    if !strips_comments && !text.is_empty() && !starts_blank {
         return false;
     }
-    let is_text = |line: &&str| !line.trim().is_empty() && !line.starts_with(comment);
-    let mut lines = text.split('\n');
-    match lines
-        .by_ref()
-        .take_while(|line| !is_scissors(line, comment))
-        .find(is_text)
-    {
-        Some(_) => false,
-        // A scissors line starts a verbose footer only if Git's diff is the first text below it.
-        // Without a diff it is one more comment, and text below it belongs to the message.
-        None => lines
-            .find(is_text)
-            .is_none_or(|line| line.starts_with("diff --")),
-    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    // Recognise Git's footer by its position: Git's own buffer starts with an empty line, and its
+    // guidance comment follows the scissors line. Any other scissors line is one more comment, and
+    // text below it belongs to the message.
+    let footer = lines.windows(2).position(|pair| {
+        starts_blank && is_scissors(pair[0], comment) && pair[1].starts_with(comment)
+    });
+    lines[..footer.unwrap_or(lines.len())]
+        .iter()
+        .all(|line| line.trim().is_empty() || line.starts_with(comment))
 }
 
 fn managed(path: &Path) -> bool {
