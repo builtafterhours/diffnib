@@ -12,7 +12,18 @@ type Snapshot<T> = OnceLock<std::result::Result<T, String>>;
 static CONFIG: Snapshot<HashMap<String, String>> = OnceLock::new();
 static COMMENT: Snapshot<String> = OnceLock::new();
 
+/// Git's standard output, which must be UTF-8. Use it for anything DiffNib acts on.
 pub fn output(args: &[&str]) -> Result<String> {
+    String::from_utf8(run(args)?).context("Git output is not UTF-8")
+}
+
+/// Git's standard output with each undecodable byte replaced by U+FFFD. Use it only for text
+/// that is sent to the provider as context.
+pub fn output_lossy(args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8_lossy(&run(args)?).into_owned())
+}
+
+fn run(args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new("git")
         .args(args)
         .output()
@@ -24,7 +35,7 @@ pub fn output(args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    String::from_utf8(output.stdout).context("Git output is not UTF-8")
+    Ok(output.stdout)
 }
 
 pub fn config(key: &str) -> Result<Option<String>> {
@@ -166,7 +177,7 @@ fn patch(exclude_generated: bool) -> Result<String> {
             ":(top,exclude,glob)**/*.css.map",
         ]);
     }
-    output(&args)
+    output_lossy(&args)
 }
 
 // Keep whole lines and UTF-8 characters; never send a broken hunk line or filename.
@@ -182,6 +193,7 @@ fn prefix(text: &str, budget: usize) -> &str {
 }
 
 pub fn staged_diff(limit: usize) -> Result<StagedDiff> {
+    // The budget counts the decoded text, which is what is sent.
     let diff = patch(false)?;
     if diff.trim().is_empty() {
         bail!("no staged changes");
@@ -192,7 +204,7 @@ pub fn staged_diff(limit: usize) -> Result<StagedDiff> {
             truncated: false,
         });
     }
-    let summary = output(&[
+    let summary = output_lossy(&[
         "diff",
         "--cached",
         "--no-ext-diff",
@@ -289,4 +301,26 @@ pub fn recent_messages(count: usize) -> Result<Vec<String>> {
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(2000).collect())
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{output, output_lossy};
+
+    #[test]
+    fn strict_output_refuses_undecodable_bytes_that_lossy_output_replaces() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let file = dir.path().join("config");
+        std::fs::write(&file, b"[a]\n\tb = caf\xe9\n").expect("write config");
+        let file = file.to_str().expect("UTF-8 temporary path");
+        let args = ["config", "--file", file, "--get", "a.b"];
+
+        let error = output(&args).expect_err("strict output should refuse Latin-1 bytes");
+        assert!(
+            format!("{error:#}").contains("Git output is not UTF-8"),
+            "{error:#}"
+        );
+        assert_eq!(output_lossy(&args).unwrap(), "caf\u{FFFD}\n");
+        assert!(output_lossy(&["no-such-command"]).is_err());
+    }
 }

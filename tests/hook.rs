@@ -42,10 +42,12 @@ struct Case {
     text: &'static str,
 }
 
-/// The result of `git commit`, and the buffer its editor was given.
+/// The result of `git commit`, and the buffer its editor was given. `buffer` is lossy text for
+/// assertions; `raw` holds the bytes as they were.
 struct Commit {
     output: Output,
     buffer: String,
+    raw: Vec<u8>,
 }
 
 impl Sandbox {
@@ -155,7 +157,7 @@ impl Sandbox {
 
     /// Installs a hook of the user's own that writes `text` above Git's buffer, keeps a copy of the
     /// result as `before-diffnib`, and then runs DiffNib's hook as the documentation describes.
-    fn chain_after(&self, text: &str) {
+    fn chain_after(&self, text: impl AsRef<[u8]>) {
         let (added, before) = (self.path("chained-text"), self.path("before-diffnib"));
         fs::write(&added, text).expect("write chained text");
         let hooks = self.repo.join(".git/hooks");
@@ -170,7 +172,7 @@ impl Sandbox {
         );
     }
 
-    fn stage(&self, name: &str, contents: &str) {
+    fn stage(&self, name: &str, contents: impl AsRef<[u8]>) {
         fs::write(self.repo.join(name), contents).expect("write staged file");
         self.git(&["add", name]);
     }
@@ -187,13 +189,18 @@ impl Sandbox {
             command.env("DIFFNIB_SKIP", "1");
         }
         let output = command.output().expect("run git commit");
-        let buffer = fs::read_to_string(&self.capture).unwrap_or_else(|_| {
+        let raw = fs::read(&self.capture).unwrap_or_else(|_| {
             panic!(
                 "the editor was not opened: {}",
                 String::from_utf8_lossy(&output.stderr)
             )
         });
-        Commit { output, buffer }
+        let buffer = String::from_utf8_lossy(&raw).into_owned();
+        Commit {
+            output,
+            buffer,
+            raw,
+        }
     }
 
     /// Runs `git commit` and asserts that it created a commit with the generated subject.
@@ -216,6 +223,15 @@ impl Sandbox {
     /// The prompt the stand-in provider was last sent.
     fn provider_prompt(&self) -> String {
         fs::read_to_string(&self.provider_prompt).expect("the provider was sent a prompt")
+    }
+
+    /// The JSON context at the end of the prompt, decoded. Its `staged_diff` is the text sent.
+    fn prompt_context(&self) -> serde_json::Value {
+        let prompt = self.provider_prompt();
+        let start = prompt
+            .rfind("\n{")
+            .expect("the prompt ends with a JSON object");
+        serde_json::from_str(&prompt[start + 1..]).expect("the prompt's JSON context")
     }
 
     /// Runs `diffnib generate` on the staged change, with the stand-in provider's reply.
@@ -781,4 +797,177 @@ fn recent_messages_hide_tickets_but_not_standard_names() {
     assert!(!prompt.contains("UTF-8: Add decoder"), "{prompt}");
     assert!(prompt.contains("Fix [ticket] for [ticket]"), "{prompt}");
     assert!(prompt.contains("Fix SHA-256 parsing"), "{prompt}");
+}
+
+#[test]
+fn undecodable_bytes_are_replaced_in_the_prompt_and_nothing_is_written() {
+    let sandbox = Sandbox::new();
+    // A Latin-1 file, which Git treats as text, beside a UTF-8 file with accented letters.
+    let latin1: &[u8] = b"caf\xe9 au lait\n";
+    sandbox.stage("latin1.txt", latin1);
+    sandbox.stage("utf8.txt", "caf\u{e9} cr\u{e8}me\n");
+    let index = sandbox.git(&["ls-files", "--stage"]);
+    sandbox.provider_replies("Add cafe notes");
+    assert_eq!(printed_message(&sandbox.generate()), "Add cafe notes\n");
+
+    let context = sandbox.prompt_context();
+    let diff = context["staged_diff"]
+        .as_str()
+        .expect("the staged diff text");
+    assert!(
+        diff.contains("+caf\u{e9} cr\u{e8}me\n"),
+        "UTF-8 patch lines should stay intact:\n{diff}"
+    );
+    assert!(
+        diff.contains("+caf\u{FFFD} au lait\n"),
+        "the undecodable byte should become U+FFFD:\n{diff}"
+    );
+    assert_eq!(context["staged_diff_truncated"], false);
+
+    // Nothing DiffNib reads is written: the index (with the staged blob) and the file stay as they were.
+    assert_eq!(sandbox.git(&["ls-files", "--stage"]), index);
+    assert_eq!(fs::read(sandbox.repo.join("latin1.txt")).unwrap(), latin1);
+}
+
+#[test]
+fn undecodable_diff_over_the_budget_is_abbreviated_within_the_limit() {
+    let sandbox = Sandbox::new();
+    const LIMIT: usize = 2000;
+    sandbox.set_config("diffnib.maxDiffBytes", &LIMIT.to_string());
+    // Each "x" and undecodable byte is 2 bytes in the patch, but U+FFFD takes 3 bytes in place of
+    // the byte. The raw diff fits the budget; the text sent after replacement does not.
+    let mut latin1 = b"x\xe9".repeat(10);
+    latin1.push(b'\n');
+    let latin1 = latin1.repeat(60);
+    sandbox.stage("latin1.txt", &latin1);
+    sandbox.stage("utf8.txt", "caf\u{e9}\n");
+    sandbox.provider_replies("Add notes");
+    assert_eq!(printed_message(&sandbox.generate()), "Add notes\n");
+
+    let context = sandbox.prompt_context();
+    let diff = context["staged_diff"]
+        .as_str()
+        .expect("the staged diff text");
+    assert_eq!(context["staged_diff_truncated"], true);
+    assert!(
+        diff.len() <= LIMIT,
+        "the decoded diff is {} bytes, over the {LIMIT}-byte budget:\n{diff}",
+        diff.len()
+    );
+    assert!(diff.contains("Changed files"), "{diff}");
+    // The patch excerpts must be there too, not only the summary: a complete Latin-1 added line
+    // with U+FFFD in place of each byte, and the UTF-8 file's added line intact.
+    let latin1_line = format!("+{}\n", "x\u{FFFD}".repeat(10));
+    assert!(
+        diff.contains(&latin1_line),
+        "a complete Latin-1 added line should be kept:\n{diff}"
+    );
+    assert!(
+        diff.contains("+caf\u{e9}\n"),
+        "the UTF-8 added line should be intact:\n{diff}"
+    );
+}
+
+#[test]
+fn undecodable_staged_file_still_gets_a_generated_subject_on_commit() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    sandbox.stage("latin1.txt", b"caf\xe9 au lait\n");
+
+    let buffer = sandbox.assert_committed(&[]);
+
+    assert_message_above_help(&buffer, "#");
+    assert!(sandbox.provider_started());
+    assert_eq!(sandbox.last_subject(), GENERATED);
+}
+
+/// The bytes of Git's verbose footer: from its scissors line to the end of the buffer.
+fn footer_bytes(buffer: &[u8]) -> &[u8] {
+    let at = buffer
+        .windows(SCISSORS.len())
+        .position(|window| window == SCISSORS.as_bytes())
+        .expect("buffer has a scissors line");
+    let line = buffer[..at].iter().rposition(|byte| *byte == b'\n');
+    &buffer[line.map_or(0, |i| i + 1)..]
+}
+
+#[test]
+fn verbose_commit_with_undecodable_staged_file_keeps_git_footer_bytes() {
+    // Git's verbose buffer has its footer after an empty line in both layouts. With "d" as the
+    // marker, the diff's own "diff --git" header starts with the marker too.
+    let cases: [(&str, &[&str]); 4] = [
+        ("#", &["-v"]),
+        ("#", &["-v", "--cleanup=scissors"]),
+        ("d", &["-v"]),
+        ("d", &["-v", "--cleanup=scissors"]),
+    ];
+    for (marker, args) in cases {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("core.commentChar", marker);
+        sandbox.install();
+        sandbox.stage("latin1.txt", b"caf\xe9 au lait\n");
+        // Git's own buffer, written without the hook, is the reference for the footer.
+        let reference = sandbox.commit(args, false).raw;
+        let footer = footer_bytes(&reference);
+        assert!(
+            footer.contains(&0xe9),
+            "{marker} {args:?}: the footer should hold the raw staged byte"
+        );
+
+        let commit = sandbox.commit(args, true);
+
+        assert!(
+            commit.output.status.success(),
+            "{marker} {args:?} commit failed: {}",
+            String::from_utf8_lossy(&commit.output.stderr)
+        );
+        assert!(sandbox.provider_started(), "{marker} {args:?}");
+        assert_eq!(sandbox.last_subject(), GENERATED, "{marker} {args:?}");
+        // The generated message comes first, then Git's buffer exactly as Git wrote it.
+        assert_eq!(
+            commit.raw,
+            [format!("{GENERATED}\n\n").as_bytes(), &reference].concat(),
+            "{marker} {args:?}"
+        );
+    }
+}
+
+#[test]
+fn undecodable_text_from_a_chained_hook_is_kept_and_provider_not_started() {
+    // Each case: the cleanup mode, commit arguments, and what the chained hook writes above Git's
+    // buffer. Git commits the Latin-1 subject in each, so DiffNib must not take it for a comment
+    // or for part of Git's footer, which has a comment line directly after its scissors line.
+    let subject: &[u8] = b"Caf\xe9 : subject from chained hook\n";
+    let cases: [(&str, &[&str], String); 3] = [
+        ("whitespace", &["-v"], "\n# ".to_owned()),
+        ("whitespace", &[], "\n# ".to_owned()),
+        ("strip", &[], format!("\n# {SCISSORS}\n")),
+    ];
+    for (cleanup, commit_args, above) in cases {
+        let name = format!("{cleanup} {commit_args:?} {above:?}");
+        let text = [above.as_bytes(), subject].concat();
+        let sandbox = Sandbox::new();
+        sandbox.set_config("commit.cleanup", cleanup);
+        sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
+        sandbox.stage("latin1.txt", b"caf\xe9 au lait\n");
+        sandbox.chain_after(&text);
+
+        let commit = sandbox.commit(commit_args, true);
+
+        assert!(
+            commit.output.status.success(),
+            "{name}: commit failed: {}",
+            String::from_utf8_lossy(&commit.output.stderr)
+        );
+        assert!(!sandbox.provider_started(), "{name}: provider ran");
+        let before = fs::read(sandbox.path("before-diffnib")).expect("read copy");
+        assert!(before.starts_with(&text), "{name}");
+        assert_eq!(commit.raw, before, "{name}: user text must not be changed");
+        let message = sandbox.git(&["log", "-1", "--encoding=UTF-8", "--format=%B"]);
+        assert!(
+            message.contains("Caf\u{e9} : subject from chained hook\n"),
+            "{name}: {message}"
+        );
+        assert!(!message.contains(GENERATED), "{name}: {message}");
+    }
 }
