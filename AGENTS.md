@@ -14,7 +14,7 @@ Cargo resolves dependencies from Cargo.lock on the first run.
 Tests must run without provider credentials, network calls or a running service.
 Do not source .env.example for tests. Use a disposable Git repository for
 manual hook checks. Leave the developer's hooks, Git configuration and
-keyring untouched.
+keyring untouched. The release script test in `tests/release_version.rs` runs `python3`, so the tests need python3 on the PATH.
 
 Never commit credentials or log API keys. Preserve the hook's refusal to
 overwrite unmanaged hooks and its fallback to manual commit messages.

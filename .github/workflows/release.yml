@@ -2,6 +2,7 @@ name: release
 
 # Every merge to main builds and releases the next version, following software-factory's tag-based versioning:
 # start at 1.0.0, increment the patch, and roll patch 9 into the next minor. Dispatch on main for a major or retry.
+# A publishing run on a commit that does not contain the latest release tag, such as a retry of an older run, publishes nothing.
 # Versions are stamped only into the build; tags are created when publishing. Haiku notes use ANTHROPIC_API_KEY,
 # with GitHub-generated notes as a fallback. Pull requests build and smoke-test without publishing or using secrets.
 #
@@ -63,6 +64,14 @@ jobs:
           BUMP: ${{ inputs.bump || 'next' }}
         run: |
           git fetch --force --tags origin
+          if [ "$PUBLISH" = true ]; then
+            newer_tag="$(python3 scripts/release_version.py newer)"
+            if [ -n "$newer_tag" ]; then
+              echo "::warning::A newer release, $newer_tag, exists and this commit does not contain it, so nothing is published"
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           if [ "$PUBLISH" = true ] && [ "$BUMP" != major ] && \
             git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "This commit has already been released"
