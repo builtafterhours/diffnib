@@ -1,11 +1,13 @@
 use crate::{Provider, Settings, generate, git};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
-use std::{fs, io::Write, path::Path};
+use std::{cell::OnceCell, fs, io::Write, path::Path};
 
 const MARKER: &str = "# Installed by DiffNib v1";
 /// Git's line separating the message from the diff it appends for a verbose commit.
 const SCISSORS: &str = "------------------------ >8 ------------------------";
+/// Git's identity for a sign-off or its author line, as `Name <email>` bytes.
+type Identity = fn() -> Result<Vec<u8>>;
 
 /// Matches as Git does when it cuts the message: marker, one space, the line and nothing else.
 fn is_scissors(line: &[u8], comment: &str) -> bool {
@@ -29,10 +31,27 @@ fn is_comment_line(line: &[u8], comment: &str) -> bool {
     !comment.contains(':') && matches!(rest.first(), None | Some(b' ' | b'\t'))
 }
 
+/// Whether an undecodable line is Git's own author line: the comment marker, one space, a label of
+/// UTF-8 text, then the author's identity byte for byte to the end of the line. The label is not
+/// compared, because Git translates it.
+fn is_author_line(line: &[u8], comment: &str, identity: &[u8]) -> bool {
+    let Some(rest) = line
+        .strip_prefix(comment.as_bytes())
+        .and_then(|rest| rest.strip_prefix(b" "))
+    else {
+        return false;
+    };
+    let Some(label) = rest.strip_suffix(identity) else {
+        return false;
+    };
+    !label.is_empty() && std::str::from_utf8(label).is_ok()
+}
+
 /// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it
 /// does not, so the user's text is left alone. Every line above Git's footer must be UTF-8 and
-/// blank or a comment. The footer is not inspected: its diff may hold a file in another encoding.
-fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool {
+/// blank or a comment, except that Git's own author line may hold the author's name undecoded. The
+/// footer is not inspected: its diff may hold a file in another encoding.
+fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>, author: Identity) -> bool {
     let starts_blank = buffer.starts_with(b"\n");
     // Other cleanup modes keep marker lines in the commit, so one at the top may be the user's
     // subject. Git starts its own text with an empty line.
@@ -47,9 +66,23 @@ fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool
     let footer = lines.windows(2).position(|pair| {
         starts_blank && is_scissors(pair[0], comment) && is_comment_line(pair[1], comment)
     });
-    lines[..footer.unwrap_or(lines.len())].iter().all(|line| {
-        std::str::from_utf8(line)
-            .is_ok_and(|text| text.trim().is_empty() || is_comment_line(line, comment))
+    let above = &lines[..footer.unwrap_or(lines.len())];
+    // Git is asked for the author at most once, and only when an undecodable line needs it.
+    let identity = OnceCell::new();
+    let author_identity = || identity.get_or_init(|| author().ok()).as_deref();
+    above.iter().enumerate().all(|(index, line)| {
+        match std::str::from_utf8(line) {
+            Ok(text) => text.trim().is_empty() || is_comment_line(line, comment),
+            // Git writes the author's name as its own bytes, below a bare comment line. Any other
+            // undecodable line is the user's, and is kept.
+            Err(_) => {
+                is_comment_line(line, comment)
+                    && index > 0
+                    && above[index - 1] == comment.as_bytes()
+                    && author_identity()
+                        .is_some_and(|identity| is_author_line(line, comment, identity))
+            }
+        }
     })
 }
 
@@ -57,28 +90,30 @@ fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool
 const SIGN_OFF_START: &[u8] = b"\n\nSigned-off-by: ";
 
 /// Whether the buffer is Git's empty message with only the committer's own sign-off, as
-/// `commit -s` writes it: the sign-off line is `identity` byte for byte, and what follows it is
-/// nothing or starts with a blank line and passes `is_empty_message`. Git is asked for the
-/// identity only when the buffer starts as such a sign-off does, so other commits never reach it.
-/// Another sign-off, a trailer under it or any other text makes the buffer the user's.
+/// `commit -s` writes it: the sign-off line is the committer's identity byte for byte, and what
+/// follows it is nothing or starts with a blank line and passes `is_empty_message`. Git is asked for
+/// the committer only when the buffer starts as such a sign-off does, so other commits never reach
+/// it. Another sign-off, a trailer under it or any other text makes the buffer the user's.
 fn is_signed_off_empty_message(
     buffer: &[u8],
     comment: &str,
     cleanup: Option<&str>,
-    identity: impl FnOnce() -> Result<Vec<u8>>,
+    committer: Identity,
+    author: Identity,
 ) -> bool {
     let Some(rest) = buffer.strip_prefix(SIGN_OFF_START) else {
         return false;
     };
     // An identity Git cannot give leaves the buffer alone, like any other doubt.
-    let Ok(mut line) = identity() else {
+    let Ok(mut line) = committer() else {
         return false;
     };
     line.push(b'\n');
     let Some(after) = rest.strip_prefix(line.as_slice()) else {
         return false;
     };
-    (after.is_empty() || after.starts_with(b"\n")) && is_empty_message(after, comment, cleanup)
+    (after.is_empty() || after.starts_with(b"\n"))
+        && is_empty_message(after, comment, cleanup, author)
 }
 
 fn managed(path: &Path) -> bool {
@@ -195,8 +230,14 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
     // verbose footer may hold a staged file in another encoding.
     let cleanup = git::config("commit.cleanup")?;
     let cleanup = cleanup.as_deref();
-    if !is_empty_message(&original, comment, cleanup)
-        && !is_signed_off_empty_message(&original, comment, cleanup, git::committer_identity)
+    if !is_empty_message(&original, comment, cleanup, git::author_identity)
+        && !is_signed_off_empty_message(
+            &original,
+            comment,
+            cleanup,
+            git::committer_identity,
+            git::author_identity,
+        )
     {
         return Ok(());
     }

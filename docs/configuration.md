@@ -402,13 +402,16 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
   it is a scissors line with a comment directly after it, in a buffer whose first
   line is blank. When `commit.cleanup` keeps comment lines (`whitespace`,
   `verbatim` or `scissors`), only a buffer that is empty or starts with a blank
-  line is populated.
+  line is populated. Git's own author line, which holds an author's name in an older
+  encoding such as Latin-1 unchanged, is accepted when a bare comment line is directly
+  above it; any other comment line that is not UTF-8 leaves the buffer alone.
   Limits: only the `commit.cleanup` setting counts, because Git does not tell the
   hook about `--cleanup` on the command line. Text another hook places after a
   leading blank line, in the form of Git's comments or footer, cannot be told from
   Git's. A sign-off another hook writes in Git's place, with exactly the committer's
   own name and email, is taken for Git's. In a verbose commit, a comment line another
-  hook puts above Git's text stops generation.
+  hook puts above Git's text stops generation. A line another hook writes in the form of
+  Git's author line, with a name in another encoding, is taken for Git's.
   Explicit `-m`/`-F` messages, templates, merge/squash messages,
   reused messages, amend and rebase messages are preserved, with no provider call.
 - Initial commits, deletions, and binary-file summaries work through Git's own

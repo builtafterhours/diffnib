@@ -212,6 +212,11 @@ impl Sandbox {
 
     /// Runs `git commit` with `args`. With `hooked` false, DIFFNIB_SKIP stops the hook.
     fn commit(&self, args: &[&str], hooked: bool) -> Commit {
+        self.commit_os(&os_args(args), hooked)
+    }
+
+    /// Like `commit`, for arguments that need not be UTF-8, such as a Latin-1 `--author`.
+    fn commit_os(&self, args: &[&OsStr], hooked: bool) -> Commit {
         let _ = fs::remove_file(&self.capture);
         let mut command = self.command("git");
         command
@@ -252,6 +257,11 @@ impl Sandbox {
     /// buffer cannot be read from a normal commit: Git ignores the sign-off when it checks for an
     /// empty message, so it would abort without an editor run that keeps the buffer.
     fn git_buffer(&self, args: &[&str]) -> Commit {
+        self.git_buffer_os(&os_args(args))
+    }
+
+    /// Like `git_buffer`, for arguments that need not be UTF-8.
+    fn git_buffer_os(&self, args: &[&OsStr]) -> Commit {
         let _ = fs::remove_file(&self.capture);
         let editor = self.bin.join("abort-editor");
         write_script(
@@ -373,6 +383,18 @@ impl Sandbox {
             .expect("run diffnib hook")
     }
 
+    /// Runs the hook on a prepared message file as Git does for an author named `name` and `email`:
+    /// Git gives the author to the hook in the `GIT_AUTHOR_*` variables, which `--author` sets.
+    fn run_hook_for_author(&self, file: &Path, name: &[u8], email: &str) -> Output {
+        self.command(DIFFNIB)
+            .arg("hook")
+            .arg(file)
+            .env("GIT_AUTHOR_NAME", OsStr::from_bytes(name))
+            .env("GIT_AUTHOR_EMAIL", email)
+            .output()
+            .expect("run diffnib hook")
+    }
+
     /// Whether the installed Git reads core.commentString; versions before 2.45 ignore it.
     fn git_reads_comment_string(&self) -> bool {
         let version = self.git(&["version"]);
@@ -401,6 +423,17 @@ impl Sandbox {
 fn write_script(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}")).expect("write stand-in script");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("make script executable");
+}
+
+fn os_args<'a>(args: &[&'a str]) -> Vec<&'a OsStr> {
+    args.iter().map(|arg| OsStr::new(*arg)).collect()
+}
+
+/// Whether `needle` occurs in `haystack`, byte for byte.
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
 }
 
 /// Asserts that the generated message opens the buffer, with Git's help text after it.
@@ -810,6 +843,137 @@ fn signed_off_buffer_with_other_text_is_kept_and_provider_not_started() {
             !sandbox.provider_started(),
             "{name}: provider must not run for a message the user wrote"
         );
+    }
+}
+
+#[test]
+fn latin1_author_named_in_git_help_text_fills_message_for_every_form() {
+    // With an author other than the committer, Git's help text names the author with the bytes of
+    // a Latin-1 name, after a bare comment line. Each commit form must still be filled in, and the
+    // commit must keep the author's bytes.
+    let author: &[u8] = b"Jos\xe9 <other@example.invalid>";
+    let author_arg = [b"--author=".as_slice(), author].concat();
+    let cases: [&[&str]; 4] = [&[], &["-v"], &["-s"], &["-s", "-v"]];
+    for args in cases {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
+        sandbox.install();
+        sandbox.stage("a.txt", "change\n");
+        let mut all_args = os_args(args);
+        all_args.push(OsStr::from_bytes(&author_arg));
+
+        let commit = sandbox.commit_os(&all_args, true);
+
+        assert!(
+            commit.output.status.success(),
+            "{args:?}: commit failed: {}",
+            String::from_utf8_lossy(&commit.output.stderr)
+        );
+        assert!(
+            commit.raw.starts_with(format!("{GENERATED}\n").as_bytes()),
+            "{args:?}: the generated message must open the buffer:\n{}",
+            commit.buffer
+        );
+        assert!(
+            contains_bytes(&commit.raw, author),
+            "{args:?}: Git's help text should name the author:\n{}",
+            commit.buffer
+        );
+        assert!(sandbox.provider_started(), "{args:?}: provider must run");
+        assert_eq!(sandbox.last_subject(), GENERATED, "{args:?}");
+        let object = sandbox
+            .command("git")
+            .args(["cat-file", "commit", "HEAD"])
+            .output()
+            .expect("run git cat-file");
+        assert!(object.status.success(), "{args:?}: git cat-file failed");
+        assert!(
+            contains_bytes(&object.stdout, &[b"author ", author].concat()),
+            "{args:?}: the commit must keep the author's raw name"
+        );
+        if args.contains(&"-s") {
+            let trailer = sandbox
+                .command("git")
+                .args([
+                    "log",
+                    "-1",
+                    "--format=%(trailers:key=Signed-off-by,valueonly)",
+                ])
+                .output()
+                .expect("run git log");
+            assert!(trailer.status.success());
+            assert_eq!(
+                trailer.stdout.trim_ascii_end(),
+                COMMITTER.as_bytes(),
+                "{args:?}: Git must read the committer's sign-off as a trailer"
+            );
+        }
+    }
+}
+
+/// Replaces the first occurrence of `from` in `bytes` with `to`.
+fn replace_once(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at = bytes
+        .windows(from.len())
+        .position(|window| window == from)
+        .expect("the text to replace");
+    [&bytes[..at], to, &bytes[at + from.len()..]].concat()
+}
+
+#[test]
+fn undecodable_comment_lines_that_are_not_git_author_line_are_kept() {
+    // Git's buffer for a Latin-1 author, changed in two ways: a Latin-1 comment line that is not the
+    // author's line is added, or the bare comment line above the author's line is removed. Each
+    // changed buffer must be kept byte for byte, with no provider run.
+    let author: &[u8] = b"Jos\xe9 <other@example.invalid>";
+    let author_arg = [b"--author=".as_slice(), author].concat();
+    let cases: [&[&str]; 3] = [&[], &["-v"], &["-s"]];
+    let changes: [(&str, &[u8], &[u8]); 2] = [
+        (
+            "an undecodable comment line that is not the author's",
+            b"\n#\n# Author:",
+            b"\n#\n# Caf\xe9 au lait\n# Author:",
+        ),
+        (
+            "the author's line without the bare comment line above it",
+            b"\n#\n# Author:",
+            b"\n# Author:",
+        ),
+    ];
+    for args in cases {
+        for (name, from, to) in changes {
+            let sandbox = Sandbox::new();
+            sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
+            sandbox.install();
+            sandbox.stage("a.txt", "change\n");
+            let mut all_args = os_args(args);
+            all_args.push(OsStr::from_bytes(&author_arg));
+            let git_text = sandbox.git_buffer_os(&all_args).raw;
+            assert!(
+                contains_bytes(&git_text, author),
+                "{args:?}: Git's buffer should name the author"
+            );
+            let prepared = replace_once(&git_text, from, to);
+            assert_ne!(
+                prepared, git_text,
+                "{args:?}: the case must change Git's buffer"
+            );
+            let file = sandbox.path("prepared-message");
+            fs::write(&file, &prepared).expect("write prepared message");
+
+            let output = sandbox.run_hook_for_author(&file, b"Jos\xe9", "other@example.invalid");
+
+            assert!(output.status.success(), "{args:?} {name}: hook failed");
+            assert_eq!(
+                fs::read(&file).expect("read message"),
+                prepared,
+                "{args:?} {name}: the buffer must not be changed"
+            );
+            assert!(
+                !sandbox.provider_started(),
+                "{args:?} {name}: provider must not run"
+            );
+        }
     }
 }
 

@@ -149,14 +149,24 @@ pub fn path(name: &str) -> Result<PathBuf> {
 
 /// The committer as `commit -s` writes it in a sign-off: `Name <email>`, as the bytes Git writes.
 /// The name may not be UTF-8 (Git writes a Latin-1 name in its own bytes), so these are not decoded.
-/// `git var` adds the date and zone after the email, which the sign-off does not have, so they are
-/// dropped.
 pub fn committer_identity() -> Result<Vec<u8>> {
-    let mut ident = run(&["var", "GIT_COMMITTER_IDENT"])?;
+    identity("GIT_COMMITTER_IDENT")
+}
+
+/// The author as Git's own help text names it: `Name <email>`, as the bytes Git writes. Inside the
+/// hook, Git has already applied `--author` and the `GIT_AUTHOR_*` variables to it.
+pub fn author_identity() -> Result<Vec<u8>> {
+    identity("GIT_AUTHOR_IDENT")
+}
+
+/// One identity from `git var`, as `Name <email>`, with the bytes Git writes. `git var` adds the
+/// date and zone after the email, which neither line Git writes has, so they are dropped.
+fn identity(variable: &str) -> Result<Vec<u8>> {
+    let mut ident = run(&["var", variable])?;
     let end = ident
         .iter()
         .rposition(|byte| *byte == b'>')
-        .context("Git gave no committer identity")?;
+        .with_context(|| format!("Git gave no identity for {variable}"))?;
     ident.truncate(end + 1);
     Ok(ident)
 }
