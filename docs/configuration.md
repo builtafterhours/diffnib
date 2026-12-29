@@ -447,7 +447,7 @@ the default 100000 bytes.
 By default, DiffNib sends the last 10 non-merge commit messages reachable from
 `HEAD` as style examples, most recent first. It asks the model to follow their
 capitalization, prefixes, scopes, and body conventions, without copying their
-facts. Each example is capped at 2000 characters. A new repository with no commits
+facts. Each example is capped at 2000 characters. DiffNib asks Git for these messages in UTF-8 whatever `i18n.logOutputEncoding` says, and replaces any byte that is not valid UTF-8 with U+FFFD, so one message in another encoding does not stop generation. A new repository with no commits
 falls back to an imperative subject and optional body. Detached HEAD still gets
 history context, but has no branch name from which to detect a ticket.
 

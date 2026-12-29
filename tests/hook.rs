@@ -6,6 +6,7 @@
 use std::{
     ffi::OsStr,
     fs,
+    io::Write,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -239,6 +240,43 @@ impl Sandbox {
             String::from_utf8_lossy(&commit.output.stderr)
         );
         commit.buffer
+    }
+
+    /// Adds a commit to the current branch whose message is `message` exactly as given. It is written
+    /// straight to the object database, so Git does not re-encode it, and no `encoding` header is set.
+    fn commit_raw_message(&self, message: &[u8]) {
+        let tree = self.git(&["rev-parse", "HEAD^{tree}"]);
+        let parent = self.git(&["rev-parse", "HEAD"]);
+        let ident = "DiffNib Test <test@example.invalid> 1700000000 +0000";
+        let mut object = format!(
+            "tree {}\nparent {}\nauthor {ident}\ncommitter {ident}\n\n",
+            tree.trim(),
+            parent.trim()
+        )
+        .into_bytes();
+        object.extend_from_slice(message);
+        let mut child = self
+            .command("git")
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run git hash-object");
+        child
+            .stdin
+            .take()
+            .expect("git hash-object stdin")
+            .write_all(&object)
+            .expect("write commit object");
+        let output = child.wait_with_output().expect("wait for git hash-object");
+        assert!(
+            output.status.success(),
+            "git hash-object failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let sha = String::from_utf8(output.stdout).expect("object name is UTF-8");
+        self.git(&["update-ref", "HEAD", sha.trim()]);
     }
 
     /// Makes the stand-in provider answer the next generation with `text`.
@@ -885,6 +923,54 @@ fn recent_messages_hide_tickets_but_not_standard_names() {
     assert!(!prompt.contains("UTF-8: Add decoder"), "{prompt}");
     assert!(prompt.contains("Fix [ticket] for [ticket]"), "{prompt}");
     assert!(prompt.contains("Fix SHA-256 parsing"), "{prompt}");
+}
+
+#[test]
+fn recent_message_in_a_legacy_log_encoding_keeps_its_accented_letter() {
+    let sandbox = Sandbox::new();
+    // The message is stored as UTF-8; only the log output encoding is Latin-1.
+    sandbox.set_config("i18n.logOutputEncoding", "ISO-8859-1");
+    sandbox.stage("a.txt", "notes\n");
+    sandbox.git(&["commit", "-q", "-m", "Caf\u{e9} notes"]);
+    sandbox.stage("b.txt", "change\n");
+    sandbox.provider_replies("Add notes");
+    assert_eq!(printed_message(&sandbox.generate()), "Add notes\n");
+
+    let context = sandbox.prompt_context();
+    let recent = context["recent_commit_messages"]
+        .as_array()
+        .expect("recent commit messages");
+    assert_eq!(
+        recent[0], "Caf\u{e9} notes",
+        "the recent message should arrive exactly, with its accented letter:\n{context}"
+    );
+}
+
+#[test]
+fn undecodable_recent_message_is_replaced_and_the_others_are_kept() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("first.txt", "first\n");
+    sandbox.git(&["commit", "-q", "-m", "First change"]);
+    // Latin-1 bytes that are not valid UTF-8, with no encoding header, between two ordinary commits.
+    sandbox.commit_raw_message(b"Caf\xe9 middle\n");
+    sandbox.stage("third.txt", "third\n");
+    sandbox.git(&["commit", "-q", "-m", "Third change"]);
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies("Parse input");
+    assert_eq!(printed_message(&sandbox.generate()), "Parse input\n");
+
+    let context = sandbox.prompt_context();
+    let recent: Vec<&str> = context["recent_commit_messages"]
+        .as_array()
+        .expect("recent commit messages")
+        .iter()
+        .map(|message| message.as_str().expect("a message string"))
+        .collect();
+    assert_eq!(
+        recent,
+        ["Third change", "Caf\u{FFFD} middle", "First change", "Base"],
+        "every recent message should be kept, in order, with the bad byte replaced:\n{context}"
+    );
 }
 
 #[test]

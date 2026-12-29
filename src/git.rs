@@ -285,8 +285,11 @@ pub fn recent_messages(count: usize) -> Result<Vec<String>> {
     if !head.status.success() {
         bail!("cannot resolve HEAD for recent commit context");
     }
-    let messages = output(&[
+    // Messages are only style examples: ask for UTF-8 whatever i18n.logOutputEncoding says, and
+    // replace any bytes that still cannot be decoded, rather than refusing the whole history.
+    let messages = output_lossy(&[
         "log",
+        "--encoding=UTF-8",
         "--no-show-signature",
         "--no-color",
         "--no-merges",
