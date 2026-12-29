@@ -745,6 +745,67 @@ fn body_line_starting_with_semicolon_comment_char_keeps_one_leading_space() {
 }
 
 #[test]
+fn body_right_after_subject_gets_one_blank_line() {
+    // Git reads the first paragraph as the subject, so a body line with no blank line before it
+    // would join the subject and push the ticket into the middle of it.
+    let sandbox = Sandbox::new();
+    sandbox.set_config("diffnib.ticket", "ABC-1");
+    sandbox.set_config("diffnib.ticketFormat", "{subject} [{ticket}]");
+    sandbox.set_config("diffnib.maxSubjectLength", "40");
+    sandbox.install();
+    let subject = "Short subject [ABC-1]";
+    let cases = [
+        (
+            "Short subject\nThis body follows directly and is quite long indeed",
+            format!("{subject}\n\nThis body follows directly and is quite long indeed\n"),
+        ),
+        // A first body line that starts with Git's comment marker keeps its one leading space.
+        (
+            "Short subject\n#include order changed",
+            format!("{subject}\n\n #include order changed\n"),
+        ),
+        // A line holding only a no-break space is text to Git, so it does not count as the blank line.
+        (
+            "Short subject\n\u{a0}\nThis body follows directly",
+            format!("{subject}\n\n\u{a0}\nThis body follows directly\n"),
+        ),
+    ];
+    for (index, (reply, expected)) in cases.iter().enumerate() {
+        sandbox.stage(&format!("change-{index}.txt"), "change\n");
+        sandbox.provider_replies(reply);
+        assert_eq!(printed_message(&sandbox.generate()), *expected, "{reply:?}");
+
+        let buffer = sandbox.assert_committed(&[]);
+        assert!(
+            buffer.starts_with(expected),
+            "{reply:?}: buffer should open with the printed message:\n{buffer}"
+        );
+        assert_eq!(sandbox.last_subject(), subject, "{reply:?}");
+    }
+}
+
+#[test]
+fn reply_that_already_has_its_blank_line_or_no_body_is_unchanged() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("a.txt", "change\n");
+    // A line of spaces and tabs is blank to Git too, so it counts as the blank line and is kept.
+    let replies = [
+        "Generated subject\n\nKeep the body",
+        "Generated subject\n\n\nKeep the body",
+        "Generated subject\n \t\nKeep the body",
+        "Generated subject",
+    ];
+    for reply in replies {
+        sandbox.provider_replies(reply);
+        assert_eq!(
+            printed_message(&sandbox.generate()),
+            format!("{reply}\n"),
+            "{reply:?}"
+        );
+    }
+}
+
+#[test]
 fn sandbox_ignores_git_settings_from_the_environment() {
     // Run one of the tests above in a process whose Git environment points outside its sandbox, at
     // a hook that DiffNib would be free to replace.
