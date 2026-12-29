@@ -220,6 +220,15 @@ impl Sandbox {
         fs::write(&self.provider_reply, reply.to_string()).expect("write provider reply");
     }
 
+    /// Replaces the stand-in provider with `body`, for tests where it must not read its input. It
+    /// still records that it ran, so `provider_started` reports it.
+    fn replace_provider(&self, body: &str) {
+        write_script(
+            &self.bin.join("claude"),
+            &format!(": > '{}'\n{body}", self.provider_marker.display()),
+        );
+    }
+
     /// The prompt the stand-in provider was last sent.
     fn provider_prompt(&self) -> String {
         fs::read_to_string(&self.provider_prompt).expect("the provider was sent a prompt")
@@ -970,4 +979,63 @@ fn undecodable_text_from_a_chained_hook_is_kept_and_provider_not_started() {
         );
         assert!(!message.contains(GENERATED), "{name}: {message}");
     }
+}
+
+/// Stages a change whose diff is well over the 64 KiB pipe buffer, so a prompt written to a CLI
+/// that has already exited cannot fit in the pipe.
+fn stage_change_larger_than_pipe_buffer(sandbox: &Sandbox) {
+    sandbox.set_config("diffnib.maxDiffBytes", "1000000");
+    let lines: String = (0..60_000).map(|i| format!("{i:06}\n")).collect();
+    sandbox.stage("large.txt", lines);
+    assert!(sandbox.git(&["diff", "--cached"]).len() > 256 * 1024);
+}
+
+#[test]
+fn provider_that_exits_early_is_reported_as_failed_not_as_broken_pipe() {
+    let sandbox = Sandbox::new();
+    stage_change_larger_than_pipe_buffer(&sandbox);
+    // Exits at once without reading its prompt, and writes to stderr, which DiffNib must hide.
+    sandbox.replace_provider("printf 'secret-prompt-text' >&2\nexit 1\n");
+
+    let output = sandbox.generate();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "generate should fail:\n{stderr}");
+    assert!(
+        sandbox.provider_started(),
+        "the stand-in provider should have run"
+    );
+    assert!(
+        stderr.contains("claude-code exited with exit status: 1"),
+        "the failed CLI should be named with its exit status:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("run the CLI directly"),
+        "the advice to run the CLI directly should be given:\n{stderr}"
+    );
+    assert!(!stderr.contains("Broken pipe"), "{stderr}");
+    assert!(!stderr.contains("secret-prompt-text"), "{stderr}");
+    assert!(output.stdout.is_empty(), "no message should be printed");
+}
+
+#[test]
+fn provider_that_exits_successfully_without_reading_the_prompt_fails() {
+    let sandbox = Sandbox::new();
+    stage_change_larger_than_pipe_buffer(&sandbox);
+    // Prints a valid reply and exits 0 without reading its prompt; the reply must not be used.
+    sandbox.replace_provider(&format!("printf '%s' '{PROVIDER_JSON}'\n"));
+
+    let output = sandbox.generate();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "generate should fail:\n{stderr}");
+    assert!(
+        sandbox.provider_started(),
+        "the stand-in provider should have run"
+    );
+    assert!(
+        stderr.contains("claude-code did not read the whole prompt"),
+        "the error should name the provider and the unread prompt:\n{stderr}"
+    );
+    assert!(output.stdout.is_empty(), "no message should be printed");
 }
