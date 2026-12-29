@@ -135,9 +135,16 @@ fn load_config() -> Result<HashMap<String, String>> {
 }
 
 pub fn path(name: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(
+    let path = PathBuf::from(
         output(&["rev-parse", "--path-format=absolute", "--git-path", name])?.trim_end(),
-    ))
+    );
+    // Git before 2.31 does not know --path-format=absolute. It echoes the option and then prints a
+    // relative path, which must never become the location of a hook. Only a root is asked for: on
+    // Windows, Git may leave the drive letter out, and is_absolute() would refuse that usable path.
+    if !path.has_root() {
+        bail!("Git did not return an absolute path for {name}; DiffNib needs Git 2.31 or newer");
+    }
+    Ok(path)
 }
 
 pub struct StagedDiff {

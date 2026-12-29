@@ -27,7 +27,7 @@ run `git commit`, and review the generated message in your usual editor.
 
 ## Quickstart
 
-Requires Git and a POSIX shell (Git Bash on Windows). No Rust toolchain needed:
+Requires Git 2.31 or newer and a POSIX shell (Git Bash on Windows). No Rust toolchain needed:
 the installer downloads a prebuilt binary for macOS (Apple silicon or Intel),
 Linux (x86_64 or arm64, any distribution), or Windows x86_64 into `~/.local/bin`.
 Ensure that directory is on your `PATH`. See the [installation guide](docs/configuration.md#install)

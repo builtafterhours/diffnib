@@ -17,7 +17,7 @@ global setup without changing how you stage or review commits.
 
 ## Install
 
-Requires Git and a POSIX shell for the hook (macOS, Linux, or Git Bash on Windows).
+Requires Git 2.31 or newer and a POSIX shell for the hook (macOS, Linux, or Git Bash on Windows).
 
 ### Prebuilt Binary
 
