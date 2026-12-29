@@ -922,17 +922,23 @@ fn replace_once(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 
 #[test]
 fn undecodable_comment_lines_that_are_not_git_author_line_are_kept() {
-    // Git's buffer for a Latin-1 author, changed in two ways: a Latin-1 comment line that is not the
-    // author's line is added, or the bare comment line above the author's line is removed. Each
-    // changed buffer must be kept byte for byte, with no provider run.
+    // Git's buffer for a Latin-1 author, changed in three ways: a Latin-1 comment line that is not the
+    // author's line is added, a Latin-1 line that is not a comment is added, or the bare comment line
+    // above the author's line is removed. Each changed buffer must be kept byte for byte, with no
+    // provider run.
     let author: &[u8] = b"Jos\xe9 <other@example.invalid>";
     let author_arg = [b"--author=".as_slice(), author].concat();
     let cases: [&[&str]; 3] = [&[], &["-v"], &["-s"]];
-    let changes: [(&str, &[u8], &[u8]); 2] = [
+    let changes: [(&str, &[u8], &[u8]); 3] = [
         (
             "an undecodable comment line that is not the author's",
             b"\n#\n# Author:",
             b"\n#\n# Caf\xe9 au lait\n# Author:",
+        ),
+        (
+            "an undecodable line that is not a comment",
+            b"# Please enter",
+            b"Caf\xe9 au lait\n# Please enter",
         ),
         (
             "the author's line without the bare comment line above it",
