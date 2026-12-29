@@ -9,17 +9,18 @@ const COMMON_TICKET_PATTERNS: &str = r"[A-Z][A-Z0-9]*-[0-9]+|#[0-9]+";
 /// is exempt only when a whole match equals it, so SHA-2561 and MYUTF-8 are still tickets.
 const STANDARD_NAMES: [&str; 6] = ["UTF-8", "UTF-16", "SHA-1", "SHA-256", "SHA-512", "ISO-8601"];
 
-/// Whether a match of a ticket pattern is a ticket. `builtin` is true for DiffNib's own patterns,
-/// which exempt STANDARD_NAMES; a pattern the user configured counts every match.
-fn is_ticket(matched: &str, builtin: bool) -> bool {
-    !(builtin && STANDARD_NAMES.contains(&matched))
+/// Whether a whole match of a ticket pattern is a ticket. `builtin` is true for DiffNib's own
+/// patterns, which exempt STANDARD_NAMES; a pattern the user configured counts every match. The
+/// selected ticket always counts, even when it is a standard name.
+fn is_ticket(matched: &str, builtin: bool, selected: Option<&str>) -> bool {
+    selected == Some(matched) || !(builtin && STANDARD_NAMES.contains(&matched))
 }
 
-/// Masks each ticket match of `pattern` in `text`, leaving standard names as written.
-fn mask_tickets(pattern: &Regex, text: &str, builtin: bool) -> String {
+/// Masks each ticket match of `pattern` in `text`, leaving other standard names as written.
+fn mask_tickets(pattern: &Regex, text: &str, builtin: bool, selected: Option<&str>) -> String {
     pattern
         .replace_all(text, |caps: &Captures| {
-            if is_ticket(&caps[0], builtin) {
+            if is_ticket(&caps[0], builtin, selected) {
                 "[ticket]".to_owned()
             } else {
                 caps[0].to_owned()
@@ -102,7 +103,7 @@ impl Rules {
                 let mut tickets: Vec<&str> = ticket_pattern
                     .find_iter(&branch)
                     .map(|m| m.as_str())
-                    .filter(|ticket| is_ticket(ticket, ticket_pattern_builtin))
+                    .filter(|ticket| is_ticket(ticket, ticket_pattern_builtin, None))
                     .collect();
                 if tickets.iter().any(|ticket| {
                     ticket.is_empty()
@@ -179,8 +180,14 @@ impl Rules {
         let examples: Vec<String> = git::recent_messages(self.recent_commits)?
             .into_iter()
             .map(|message| {
-                let masked = mask_tickets(&self.standard_ticket_pattern, &message, true);
-                mask_tickets(&self.ticket_pattern, &masked, self.ticket_pattern_builtin)
+                let selected = self.ticket.as_deref();
+                let masked = mask_tickets(&self.standard_ticket_pattern, &message, true, selected);
+                mask_tickets(
+                    &self.ticket_pattern,
+                    &masked,
+                    self.ticket_pattern_builtin,
+                    selected,
+                )
             })
             .collect();
         let context = json!({
@@ -216,22 +223,18 @@ impl Rules {
 
     fn reject_tickets(&self, text: &str) -> Result<()> {
         // Every match counts, not just the first: an exempt name must not hide a later ticket.
+        // The selected ticket counts as a whole match too, so it cannot appear twice.
+        let selected = self.ticket.as_deref();
         let configured_match = self
             .ticket_pattern
             .find_iter(text)
-            .any(|m| is_ticket(m.as_str(), self.ticket_pattern_builtin));
+            .any(|m| is_ticket(m.as_str(), self.ticket_pattern_builtin, selected));
         let common_match = self
             .standard_ticket_pattern
             .find_iter(text)
-            .any(|m| is_ticket(m.as_str(), true));
-        // The selected ticket may be a standard name, so it is checked as text as well.
-        let selected = self
-            .ticket
-            .as_deref()
-            .is_some_and(|ticket| text.contains(ticket));
+            .any(|m| is_ticket(m.as_str(), true, selected));
         if configured_match
             || common_match
-            || selected
             || text.contains("[ticket]")
             || text.contains("{ticket}")
         {

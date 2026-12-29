@@ -722,13 +722,42 @@ fn explicit_ticket_settings_win_over_standard_names() {
     assert_eq!(printed_message(&sandbox.generate()), "UTF-8: Parse input\n");
     sandbox.provider_replies("Handle UTF-8 input");
     assert_ticket_rejected(&sandbox.generate(), "Handle UTF-8 input");
+
+    // The configured pattern's boundaries decide what the selected ticket is in text.
+    let sandbox = Sandbox::new();
+    sandbox.set_config("diffnib.ticketPattern", r"\bops-[0-9]{2}\b");
+    sandbox.set_config("diffnib.ticket", "ops-12");
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies("Handle ops-123 timeout");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        "ops-12: Handle ops-123 timeout\n"
+    );
+    sandbox.provider_replies("Handle ops-12 timeout");
+    assert_ticket_rejected(&sandbox.generate(), "Handle ops-12 timeout");
+
+    // A selected name is matched as a whole too: SHA-256 is not SHA-25, so it stays exempt.
+    let sandbox = Sandbox::new();
+    sandbox.set_config("diffnib.ticket", "SHA-25");
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies("Use SHA-256");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        "SHA-25: Use SHA-256\n"
+    );
 }
 
 #[test]
 fn recent_messages_hide_tickets_but_not_standard_names() {
     let sandbox = Sandbox::new();
-    sandbox.stage("b.txt", "earlier\n");
-    sandbox.git(&["commit", "-q", "-m", "Fix UTF-8 for ABC-123"]);
+    for (file, message) in [
+        ("b.txt", "Fix UTF-8 for ABC-123"),
+        ("c.txt", "UTF-8: Add decoder"),
+        ("d.txt", "Fix SHA-256 parsing"),
+    ] {
+        sandbox.stage(file, "earlier\n");
+        sandbox.git(&["commit", "-q", "-m", message]);
+    }
     sandbox.stage("a.txt", "change\n");
     sandbox.provider_replies("Parse input");
     printed_message(&sandbox.generate());
@@ -738,5 +767,18 @@ fn recent_messages_hide_tickets_but_not_standard_names() {
         prompt.contains("Fix UTF-8 for [ticket]"),
         "recent messages should keep standard names and mask tickets:\n{prompt}"
     );
+    assert!(prompt.contains("Fix SHA-256 parsing"), "{prompt}");
     assert!(!prompt.contains("ABC-123"), "{prompt}");
+
+    // A standard name selected as the ticket is masked in history too; other names stay visible.
+    sandbox.set_config("diffnib.ticket", "UTF-8");
+    printed_message(&sandbox.generate());
+    let prompt = sandbox.provider_prompt();
+    assert!(
+        prompt.contains("[ticket]: Add decoder"),
+        "the selected ticket should be masked in recent messages:\n{prompt}"
+    );
+    assert!(!prompt.contains("UTF-8: Add decoder"), "{prompt}");
+    assert!(prompt.contains("Fix [ticket] for [ticket]"), "{prompt}");
+    assert!(prompt.contains("Fix SHA-256 parsing"), "{prompt}");
 }

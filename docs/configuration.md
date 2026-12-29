@@ -503,7 +503,9 @@ makes `fix/UTF-8-parsing` produce `UTF-8: `. Generated text is still checked aga
 the built-in pattern with the exemption: a message naming `UTF-8` passes under
 `ticketPattern=PROJ-[0-9]+` but is rejected under `ticketPattern=UTF-[0-9]+`.
 An explicit `diffnib.ticket` may name a standard name, such as `diffnib.ticket=UTF-8`
-under the default pattern, but generated text must not repeat the selected ticket.
+under the default pattern. The selected ticket counts wherever it appears as a whole
+match: generated text must not repeat it, and recent messages show it as `[ticket]`,
+while other standard names stay visible.
 
 The model is instructed to omit all ticket IDs. Generated text containing matches
 of the configured pattern, the standard uppercase ticket pattern (except the names
