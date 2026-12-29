@@ -849,3 +849,16 @@ fn undecodable_diff_over_the_budget_is_abbreviated_within_the_limit() {
     );
     assert!(diff.contains("Changed files"), "{diff}");
 }
+
+#[test]
+fn undecodable_staged_file_still_gets_a_generated_subject_on_commit() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    sandbox.stage("latin1.txt", b"caf\xe9 au lait\n");
+
+    let buffer = sandbox.assert_committed(&[]);
+
+    assert_message_above_help(&buffer, "#");
+    assert!(sandbox.provider_started());
+    assert_eq!(sandbox.last_subject(), GENERATED);
+}
