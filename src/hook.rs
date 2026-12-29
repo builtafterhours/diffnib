@@ -14,6 +14,15 @@ fn is_scissors(line: &[u8], comment: &str) -> bool {
         == Some(SCISSORS.as_bytes())
 }
 
+/// Whether a line is one of Git's comment lines: the marker alone, or followed by a space or a
+/// tab, as Git writes them. A line that only begins with the marker's characters is not one: with
+/// `core.commentChar=S`, the sign-off line "Signed-off-by: ..." starts with the marker, and it is
+/// the user's text or Git's sign-off, never a comment.
+fn is_comment_line(line: &[u8], comment: &str) -> bool {
+    line.strip_prefix(comment.as_bytes())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b" ") || rest.starts_with(b"\t"))
+}
+
 /// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it
 /// does not, so the user's text is left alone. Every line above Git's footer must be UTF-8 and
 /// blank or a comment. The footer is not inspected: its diff may hold a file in another encoding.
@@ -30,11 +39,11 @@ fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool
     // guidance comment follows the scissors line. Any other scissors line is one more comment, and
     // text below it belongs to the message.
     let footer = lines.windows(2).position(|pair| {
-        starts_blank && is_scissors(pair[0], comment) && pair[1].starts_with(comment.as_bytes())
+        starts_blank && is_scissors(pair[0], comment) && is_comment_line(pair[1], comment)
     });
     lines[..footer.unwrap_or(lines.len())].iter().all(|line| {
         std::str::from_utf8(line)
-            .is_ok_and(|text| text.trim().is_empty() || text.starts_with(comment))
+            .is_ok_and(|text| text.trim().is_empty() || is_comment_line(line, comment))
     })
 }
 
@@ -50,16 +59,17 @@ fn is_signed_off_empty_message(
     buffer: &[u8],
     comment: &str,
     cleanup: Option<&str>,
-    identity: impl FnOnce() -> Result<String>,
+    identity: impl FnOnce() -> Result<Vec<u8>>,
 ) -> bool {
     let Some(rest) = buffer.strip_prefix(SIGN_OFF_START) else {
         return false;
     };
     // An identity Git cannot give leaves the buffer alone, like any other doubt.
-    let Ok(identity) = identity() else {
+    let Ok(mut line) = identity() else {
         return false;
     };
-    let Some(after) = rest.strip_prefix(format!("{identity}\n").as_bytes()) else {
+    line.push(b'\n');
+    let Some(after) = rest.strip_prefix(line.as_slice()) else {
         return false;
     };
     (after.is_empty() || after.starts_with(b"\n")) && is_empty_message(after, comment, cleanup)
