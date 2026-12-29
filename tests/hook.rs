@@ -626,6 +626,58 @@ fn auto_after_another_comment_char_fills_message() {
     assert_message_above_help(&buffer, "#");
 }
 
+/// A reply whose body has an ordinary line, a line starting with `#` and a line starting with `;`.
+const MARKER_BODY: &str =
+    "Generated subject\n\nKeep the ordinary line\n#include order changed\n; semicolon line\n";
+
+#[test]
+fn body_line_starting_with_git_comment_marker_keeps_one_leading_space() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies(MARKER_BODY);
+
+    // Only the line that starts with the default marker gets the space; the others are unchanged.
+    let printed = printed_message(&sandbox.generate());
+    assert_eq!(
+        printed,
+        "Generated subject\n\nKeep the ordinary line\n #include order changed\n; semicolon line\n"
+    );
+
+    let buffer = sandbox.assert_committed(&[]);
+    assert!(
+        buffer.starts_with(&printed),
+        "buffer should open with the text generate printed:\n{buffer}"
+    );
+    assert_message_above_help(&buffer, "#");
+    let message = sandbox.git(&["log", "-1", "--format=%B"]);
+    assert_eq!(message.trim_end(), printed.trim_end());
+}
+
+#[test]
+fn body_line_starting_with_semicolon_comment_char_keeps_one_leading_space() {
+    let sandbox = Sandbox::new();
+    sandbox.set_config("core.commentChar", ";");
+    sandbox.install();
+    sandbox.stage("a.txt", "change\n");
+    sandbox.provider_replies(MARKER_BODY);
+
+    let printed = printed_message(&sandbox.generate());
+    assert_eq!(
+        printed,
+        "Generated subject\n\nKeep the ordinary line\n#include order changed\n ; semicolon line\n"
+    );
+
+    let buffer = sandbox.assert_committed(&[]);
+    assert!(
+        buffer.starts_with(&printed),
+        "buffer should open with the text generate printed:\n{buffer}"
+    );
+    assert_message_above_help(&buffer, ";");
+    let message = sandbox.git(&["log", "-1", "--format=%B"]);
+    assert_eq!(message.trim_end(), printed.trim_end());
+}
+
 #[test]
 fn sandbox_ignores_git_settings_from_the_environment() {
     // Run one of the tests above in a process whose Git environment points outside its sandbox, at
