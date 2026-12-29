@@ -181,11 +181,14 @@ fn patch(exclude_generated: bool) -> Result<String> {
     // diff.relative would hide files above the current directory and shorten paths, so the
     // whole staged change is read with -c. --no-relative would be refused by Git versions that
     // predate it; an unknown -c setting is ignored, and -c wins over config files and environment.
+    // --ignore-submodules=none does the same for diff.ignoreSubmodules and submodule ignore settings,
+    // which would otherwise hide a staged submodule update that git commit still records.
     let mut args = vec![
         "-c",
         "diff.relative=false",
         "diff",
         "--cached",
+        "--ignore-submodules=none",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
@@ -246,6 +249,7 @@ pub fn staged_diff(limit: usize) -> Result<StagedDiff> {
         "diff.relative=false",
         "diff",
         "--cached",
+        "--ignore-submodules=none",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",

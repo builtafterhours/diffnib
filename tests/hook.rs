@@ -1758,6 +1758,122 @@ fn diff_relative_over_the_budget_lists_every_staged_file_by_full_path() {
     );
 }
 
+/// Adds `a-sub`, a submodule of this repository, commits it, then stages a new commit inside it.
+/// Returns that new commit's id. Nothing else is staged.
+fn stage_submodule_update(sandbox: &Sandbox) -> String {
+    // The repository serves as its own submodule; Git needs leave to clone from a local path.
+    let source = sandbox.repo.to_str().expect("UTF-8 path");
+    let allow = "protocol.file.allow=always";
+    sandbox.git(&["-c", allow, "submodule", "--quiet", "add", source, "a-sub"]);
+    sandbox.git(&["commit", "-q", "-m", "Add submodule"]);
+    let (name, email) = ("user.name=DiffNib Test", "user.email=test@example.invalid");
+    let next = ["commit", "-q", "--allow-empty", "-m", "Next"];
+    sandbox.git(&[&["-C", "a-sub", "-c", name, "-c", email], &next[..]].concat());
+    let new_commit = sandbox.git(&["-C", "a-sub", "rev-parse", "HEAD"]);
+    sandbox.git(&["add", "a-sub"]);
+    new_commit.trim_end().to_owned()
+}
+
+/// Makes `git diff` hide submodule changes through the repository's configuration.
+fn ignore_in_config(sandbox: &Sandbox) {
+    sandbox.set_config("diff.ignoreSubmodules", "all");
+}
+
+/// Makes `git diff` hide `a-sub` through `ignore = all` in the staged .gitmodules.
+fn ignore_in_gitmodules(sandbox: &Sandbox) {
+    sandbox.git(&[
+        "config",
+        "-f",
+        ".gitmodules",
+        "submodule.a-sub.ignore",
+        "all",
+    ]);
+    sandbox.git(&["add", ".gitmodules"]);
+}
+
+#[test]
+fn staged_submodule_update_is_sent_when_git_ignores_submodule_diffs() {
+    let sandbox = Sandbox::new();
+    let new_commit = stage_submodule_update(&sandbox);
+    ignore_in_config(&sandbox);
+
+    sandbox.provider_replies("Update submodule");
+    assert_eq!(printed_message(&sandbox.generate()), "Update submodule\n");
+    let context = sandbox.prompt_context();
+    let diff = context["staged_diff"]
+        .as_str()
+        .expect("the staged diff text");
+    assert!(diff.contains("diff --git a/a-sub b/a-sub\n"), "{diff}");
+    assert!(
+        diff.contains(&format!("+Subproject commit {new_commit}\n")),
+        "{diff}"
+    );
+}
+
+#[test]
+fn staged_submodule_update_is_sent_with_a_file_when_gitmodules_ignores_it() {
+    let sandbox = Sandbox::new();
+    let new_commit = stage_submodule_update(&sandbox);
+    ignore_in_gitmodules(&sandbox);
+    sandbox.stage("b.txt", "added line\n");
+
+    sandbox.provider_replies("Update submodule and add file");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        "Update submodule and add file\n"
+    );
+    let context = sandbox.prompt_context();
+    let diff = context["staged_diff"]
+        .as_str()
+        .expect("the staged diff text");
+    assert!(
+        diff.contains(&format!("+Subproject commit {new_commit}\n")),
+        "{diff}"
+    );
+    assert!(diff.contains("+added line\n"), "{diff}");
+}
+
+#[test]
+fn submodule_update_is_listed_in_the_summary_when_git_ignores_it_and_the_diff_is_abbreviated() {
+    type Setup = fn(&Sandbox);
+    const LIMIT: usize = 2000;
+    let cases: [(&str, Setup); 2] = [
+        ("diff.ignoreSubmodules", ignore_in_config),
+        ("ignore = all in .gitmodules", ignore_in_gitmodules),
+    ];
+    for (setting, ignore) in cases {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("diffnib.maxDiffBytes", &LIMIT.to_string());
+        stage_submodule_update(&sandbox);
+        ignore(&sandbox);
+        sandbox.stage("top.txt", "top line\n".repeat(200));
+
+        sandbox.provider_replies("Update submodule and add file");
+        assert_eq!(
+            printed_message(&sandbox.generate()),
+            "Update submodule and add file\n",
+            "{setting}"
+        );
+        let context = sandbox.prompt_context();
+        assert_eq!(context["staged_diff_truncated"], true, "{setting}");
+        let diff = context["staged_diff"]
+            .as_str()
+            .expect("the staged diff text");
+        assert!(
+            diff.len() <= LIMIT,
+            "{setting}: the decoded diff is {} bytes, over the {LIMIT}-byte budget:\n{diff}",
+            diff.len()
+        );
+        let (summary, _) = diff
+            .split_once("Patch excerpts")
+            .expect("a file summary, then patch excerpts");
+        assert!(
+            summary.contains("a-sub"),
+            "{setting}: the summary should name the submodule:\n{diff}"
+        );
+    }
+}
+
 #[test]
 fn undecodable_staged_file_still_gets_a_generated_subject_on_commit() {
     let sandbox = Sandbox::new();
