@@ -370,7 +370,9 @@ An unset command exits nonzero if that scope has no matching setting. Removing
 only the local model does not hide a global model. If system, worktree, included,
 or command-scoped config also defines a value, inspect its origin before changing
 it. An empty model string is invalid, not a way to disable an inherited model.
-Anthropic and OpenAI API providers require an explicit model.
+Anthropic and OpenAI API providers require an explicit model. `diffnib install`
+warns when neither `--model` nor a configured model is set for them, and refuses an
+empty `--model` before changing anything.
 
 ```sh
 git config --local diffnib.provider codex

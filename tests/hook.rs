@@ -8,7 +8,7 @@ use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 use tempfile::TempDir;
 
@@ -158,6 +158,28 @@ impl Sandbox {
             "diffnib install failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// Sets a value in the sandbox's global Git configuration.
+    fn set_global_config(&self, key: &str, value: &str) {
+        self.git(&["config", "--global", key, value]);
+    }
+
+    /// Runs `diffnib install` with `args`, without asserting the result.
+    fn run_install(&self, args: &[&str]) -> Output {
+        self.command(DIFFNIB)
+            .arg("install")
+            .args(args)
+            .output()
+            .expect("run diffnib install")
+    }
+
+    fn hook_path(&self) -> PathBuf {
+        self.repo.join(".git/hooks/prepare-commit-msg")
+    }
+
+    fn config_bytes(&self) -> Vec<u8> {
+        fs::read(self.repo.join(".git/config")).expect("read the repository's Git configuration")
     }
 
     /// Installs a hook of the user's own that writes `text` above Git's buffer, keeps a copy of the
@@ -1132,4 +1154,244 @@ fn missing_provider_cli_is_reported_with_install_advice() {
         "the missing CLI should be named with the install advice:\n{stderr}"
     );
     assert!(output.stdout.is_empty(), "no message should be printed");
+}
+
+/// The text an install prints, on the line for a warning, when a provider has no model.
+const MODEL_WARNING: &str = "git config --local diffnib.model MODEL";
+
+#[test]
+fn blank_install_model_is_refused_before_anything_changes() {
+    for model in ["", "   ", " \t "] {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("diffnib.model", "valid-model");
+        let config = sandbox.config_bytes();
+        let output = sandbox.run_install(&["--provider", "anthropic", "--model", model]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "install with model {model:?} should fail:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("model cannot be empty"),
+            "install with model {model:?} should say the model cannot be empty:\n{stderr}"
+        );
+        assert!(
+            !sandbox.hook_path().exists(),
+            "no hook should be created for model {model:?}"
+        );
+        assert!(
+            !sandbox.repo.join(".git/hooks").exists(),
+            "no hooks directory should be created for model {model:?}"
+        );
+        assert_eq!(
+            sandbox.config_bytes(),
+            config,
+            "Git configuration should be unchanged for model {model:?}"
+        );
+
+        // With DiffNib's hook already installed, a refused install leaves it and the configuration alone.
+        sandbox.install();
+        let hook = fs::read(sandbox.hook_path()).expect("read installed hook");
+        let config = sandbox.config_bytes();
+        let output = sandbox.run_install(&["--provider", "anthropic", "--model", model]);
+        assert!(
+            !output.status.success(),
+            "install with model {model:?} should fail over an existing hook"
+        );
+        assert_eq!(
+            fs::read(sandbox.hook_path()).expect("read installed hook"),
+            hook,
+            "the installed hook should be unchanged for model {model:?}"
+        );
+        assert_eq!(
+            sandbox.config_bytes(),
+            config,
+            "Git configuration should be unchanged over an existing hook for model {model:?}"
+        );
+    }
+}
+
+/// Settings applied before an install in one of the warning cases.
+struct WarningCase {
+    name: &'static str,
+    args: &'static [&'static str],
+    setup: fn(&Sandbox),
+    /// The provider the warning must name.
+    provider: &'static str,
+}
+
+#[test]
+fn api_provider_without_model_installs_and_warns() {
+    let cases = [
+        WarningCase {
+            name: "anthropic with no model",
+            args: &["--provider", "anthropic"],
+            setup: |_| {},
+            provider: "anthropic",
+        },
+        WarningCase {
+            name: "openai with no model",
+            args: &["--provider", "openai"],
+            setup: |_| {},
+            provider: "openai",
+        },
+        WarningCase {
+            name: "global anthropic provider, no flags",
+            args: &[],
+            setup: |sandbox| sandbox.set_global_config("diffnib.provider", "anthropic"),
+            provider: "anthropic",
+        },
+        WarningCase {
+            name: "anthropic with a blank local model",
+            args: &["--provider", "anthropic"],
+            setup: |sandbox| sandbox.set_config("diffnib.model", "  "),
+            provider: "anthropic",
+        },
+    ];
+    for case in cases {
+        let sandbox = Sandbox::new();
+        (case.setup)(&sandbox);
+        let output = sandbox.run_install(case.args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{}: install should succeed:\n{stderr}",
+            case.name
+        );
+        assert!(
+            fs::read_to_string(sandbox.hook_path())
+                .is_ok_and(|hook| hook.contains("# Installed by DiffNib v1")),
+            "{}: the DiffNib hook should be installed",
+            case.name
+        );
+        assert!(
+            stderr.lines().any(|line| line.starts_with("diffnib: ")
+                && line.contains(case.provider)
+                && line.contains(MODEL_WARNING)),
+            "{}: install should warn that {} needs a model and how to set one:\n{stderr}",
+            case.name,
+            case.provider
+        );
+    }
+}
+
+#[test]
+fn install_without_api_model_need_does_not_warn() {
+    let cases = [
+        WarningCase {
+            name: "anthropic with --model",
+            args: &["--provider", "anthropic", "--model", "claude-example"],
+            setup: |_| {},
+            provider: "anthropic",
+        },
+        WarningCase {
+            name: "anthropic with a global model",
+            args: &["--provider", "anthropic"],
+            setup: |sandbox| sandbox.set_global_config("diffnib.model", "claude-example"),
+            provider: "anthropic",
+        },
+        WarningCase {
+            name: "anthropic with a local model already set",
+            args: &["--provider", "anthropic"],
+            setup: |sandbox| sandbox.set_config("diffnib.model", "claude-example"),
+            provider: "anthropic",
+        },
+        WarningCase {
+            name: "claude-code with no model",
+            args: &["--provider", "claude-code"],
+            setup: |_| {},
+            provider: "claude-code",
+        },
+        WarningCase {
+            name: "codex with no model",
+            args: &["--provider", "codex"],
+            setup: |_| {},
+            provider: "codex",
+        },
+        WarningCase {
+            name: "cursor with no model",
+            args: &["--provider", "cursor"],
+            setup: |_| {},
+            provider: "cursor",
+        },
+        WarningCase {
+            name: "no flags and no provider configured",
+            args: &[],
+            setup: |_| {},
+            provider: "claude-code",
+        },
+        WarningCase {
+            name: "an unknown configured provider",
+            args: &[],
+            setup: |sandbox| sandbox.set_config("diffnib.provider", "unknown"),
+            provider: "unknown",
+        },
+    ];
+    for case in cases {
+        let sandbox = Sandbox::new();
+        (case.setup)(&sandbox);
+        let output = sandbox.run_install(case.args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{}: install should succeed:\n{stderr}",
+            case.name
+        );
+        assert!(
+            sandbox.hook_path().exists(),
+            "{}: the DiffNib hook should be installed",
+            case.name
+        );
+        assert!(
+            !stderr.contains(MODEL_WARNING),
+            "{}: install should not warn about a model:\n{stderr}",
+            case.name
+        );
+    }
+}
+
+/// Runs diffnib with a stderr that rejects every write: the pipe's reader is gone before diffnib
+/// starts, so the result does not depend on timing. A closed descriptor would not do, because Rust
+/// reopens closed standard descriptors on /dev/null.
+fn run_with_broken_stderr(sandbox: &Sandbox, args: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().expect("create pipe");
+    drop(reader);
+    sandbox
+        .command(DIFFNIB)
+        .args(args)
+        .stderr(Stdio::from(writer))
+        .output()
+        .expect("run diffnib")
+}
+
+#[test]
+fn broken_stderr_does_not_fail_install() {
+    let sandbox = Sandbox::new();
+    // An API provider with no model, so install writes both its installed line and the warning.
+    let output = run_with_broken_stderr(&sandbox, &["install", "--provider", "anthropic"]);
+    assert!(
+        output.status.success(),
+        "install should exit 0 when its messages cannot be written, got {}",
+        output.status
+    );
+    assert!(
+        sandbox.hook_path().exists(),
+        "the hook should be installed even though its messages cannot be written"
+    );
+}
+
+#[test]
+fn broken_stderr_does_not_fail_uninstall() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    let output = run_with_broken_stderr(&sandbox, &["uninstall"]);
+    assert!(
+        output.status.success(),
+        "uninstall should exit 0 when its message cannot be written, got {}",
+        output.status
+    );
+    assert!(
+        !sandbox.hook_path().exists(),
+        "the hook should be removed even though the message cannot be written"
+    );
 }

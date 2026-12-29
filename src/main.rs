@@ -27,6 +27,11 @@ impl Provider {
             Self::Cursor => "cursor",
         }
     }
+
+    /// Whether the provider has no account default model, so generation needs one set.
+    fn needs_model(self) -> bool {
+        matches!(self, Self::Anthropic | Self::Openai)
+    }
 }
 
 #[derive(Parser)]
