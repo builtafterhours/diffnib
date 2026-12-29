@@ -310,8 +310,14 @@ impl Sandbox {
 
     /// Runs `diffnib generate` on the staged change, with the stand-in provider's reply.
     fn generate(&self) -> Output {
+        self.generate_from(&self.repo)
+    }
+
+    /// Runs `diffnib generate` from `dir`, which may be a subdirectory of the repository.
+    fn generate_from(&self, dir: &Path) -> Output {
         self.command(DIFFNIB)
             .arg("generate")
+            .current_dir(dir)
             .output()
             .expect("run diffnib generate")
     }
@@ -1039,6 +1045,86 @@ fn undecodable_diff_over_the_budget_is_abbreviated_within_the_limit() {
     assert!(
         diff.contains("+caf\u{e9}\n"),
         "the UTF-8 added line should be intact:\n{diff}"
+    );
+}
+
+#[test]
+fn diff_relative_still_sends_the_whole_staged_change_from_a_subdirectory() {
+    let sandbox = Sandbox::new();
+    sandbox.set_config("diff.relative", "true");
+    let sub = sandbox.repo.join("sub");
+    fs::create_dir_all(&sub).expect("create subdirectory");
+
+    // Only the top-level file is staged: generating from sub must not say there are no changes.
+    sandbox.stage("top.txt", "top line\n");
+    sandbox.provider_replies("Add top file");
+    assert_eq!(
+        printed_message(&sandbox.generate_from(&sub)),
+        "Add top file\n"
+    );
+    let context = sandbox.prompt_context();
+    let diff = context["staged_diff"]
+        .as_str()
+        .expect("the staged diff text");
+    assert!(diff.contains("+top line\n"), "{diff}");
+
+    // Both files are staged: the provider gets both patches, with full paths.
+    sandbox.stage("sub/inner.txt", "inner line\n");
+    sandbox.provider_replies("Add both files");
+    assert_eq!(
+        printed_message(&sandbox.generate_from(&sub)),
+        "Add both files\n"
+    );
+    let context = sandbox.prompt_context();
+    let diff = context["staged_diff"]
+        .as_str()
+        .expect("the staged diff text");
+    assert_eq!(context["staged_diff_truncated"], false);
+    assert!(diff.contains("diff --git a/top.txt b/top.txt\n"), "{diff}");
+    assert!(diff.contains("+top line\n"), "{diff}");
+    assert!(
+        diff.contains("diff --git a/sub/inner.txt b/sub/inner.txt\n"),
+        "{diff}"
+    );
+    assert!(diff.contains("+inner line\n"), "{diff}");
+}
+
+#[test]
+fn diff_relative_over_the_budget_lists_every_staged_file_by_full_path() {
+    let sandbox = Sandbox::new();
+    sandbox.set_config("diff.relative", "true");
+    const LIMIT: usize = 2000;
+    sandbox.set_config("diffnib.maxDiffBytes", &LIMIT.to_string());
+    let sub = sandbox.repo.join("sub");
+    fs::create_dir_all(&sub).expect("create subdirectory");
+    sandbox.stage("top.txt", "top line\n".repeat(200));
+    sandbox.stage("sub/inner.txt", "inner line\n".repeat(200));
+    sandbox.provider_replies("Add both files");
+    assert_eq!(
+        printed_message(&sandbox.generate_from(&sub)),
+        "Add both files\n"
+    );
+
+    let context = sandbox.prompt_context();
+    assert_eq!(context["staged_diff_truncated"], true);
+    let diff = context["staged_diff"]
+        .as_str()
+        .expect("the staged diff text");
+    assert!(
+        diff.len() <= LIMIT,
+        "the decoded diff is {} bytes, over the {LIMIT}-byte budget:\n{diff}",
+        diff.len()
+    );
+    let (summary, excerpts) = diff
+        .split_once("Patch excerpts")
+        .expect("a file summary, then patch excerpts");
+    assert!(
+        summary.contains("top.txt") && summary.contains("sub/inner.txt"),
+        "the summary should list both files by full path:\n{diff}"
+    );
+    assert!(
+        excerpts.contains("+top line\n"),
+        "the top-level file's patch should be in the excerpts:\n{diff}"
     );
 }
 

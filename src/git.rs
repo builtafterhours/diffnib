@@ -147,7 +147,12 @@ pub struct StagedDiff {
 
 fn patch(exclude_generated: bool) -> Result<String> {
     // Disable external diff programs and text conversion drivers from repository config.
+    // diff.relative would hide files above the current directory and shorten paths, so the
+    // whole staged change is read with -c. --no-relative would be refused by Git versions that
+    // predate it; an unknown -c setting is ignored, and -c wins over config files and environment.
     let mut args = vec![
+        "-c",
+        "diff.relative=false",
         "diff",
         "--cached",
         "--no-ext-diff",
@@ -204,7 +209,10 @@ pub fn staged_diff(limit: usize) -> Result<StagedDiff> {
             truncated: false,
         });
     }
+    // Same override as patch(), so the summary names every file, not only those below here.
     let summary = output_lossy(&[
+        "-c",
+        "diff.relative=false",
         "diff",
         "--cached",
         "--no-ext-diff",
