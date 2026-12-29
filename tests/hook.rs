@@ -1045,11 +1045,16 @@ fn provider_that_exits_successfully_without_reading_the_prompt_fails() {
     assert!(output.stdout.is_empty(), "no message should be printed");
 }
 
-/// The real Git, found on the inherited PATH, so a test can offer Git and nothing else.
+/// The real Git, found on the inherited PATH, so a test can offer Git and nothing else. The path is
+/// absolute even for a relative PATH entry, because a link to it is read from another directory.
 fn real_git() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|directory| directory.join("git"))
-        .find(|candidate| candidate.is_file())
+        .map(|directory| std::path::absolute(directory.join("git")).expect("absolute path"))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+        })
         .expect("git on PATH")
 }
 

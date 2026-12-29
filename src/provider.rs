@@ -8,7 +8,11 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
-use std::{path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
@@ -69,7 +73,7 @@ async fn openai(settings: &Settings, prompt: &str) -> Result<String> {
 }
 
 async fn claude_code(settings: &Settings, prompt: &str) -> Result<String> {
-    let mut command = Command::new(cli_program("claude"));
+    let mut command = Command::new(cli_program(settings, "claude")?);
     command.args([
         "--print",
         "--output-format",
@@ -97,7 +101,7 @@ async fn claude_code(settings: &Settings, prompt: &str) -> Result<String> {
 }
 
 async fn codex(settings: &Settings, prompt: &str) -> Result<String> {
-    let mut command = Command::new(cli_program("codex"));
+    let mut command = Command::new(cli_program(settings, "codex")?);
     command.args([
         "exec",
         "--json",
@@ -269,29 +273,57 @@ fn content_text(content: &Value, kind: &str) -> Result<String> {
 // --- CLI transport --------------------------------------------------------
 
 /// The program to start for a provider CLI. On Windows an npm-installed CLI is a `.cmd` file, which
-/// a bare name does not find, so PATH is searched for it; elsewhere the bare name is used as before.
-fn cli_program(name: &str) -> PathBuf {
+/// a bare name does not find, so it is looked up here; elsewhere the bare name is used as before.
+fn cli_program(settings: &Settings, name: &str) -> Result<PathBuf> {
     if cfg!(windows) {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let directories: Vec<PathBuf> = std::env::split_paths(&path).collect();
-        if let Some(program) = find_windows_program(name, &directories) {
-            return program;
+        // Where Windows looks for a bare name before PATH: beside DiffNib, then the system.
+        let mut native = Vec::new();
+        if let Ok(diffnib) = std::env::current_exe() {
+            native.extend(diffnib.parent().map(Path::to_path_buf));
         }
+        if let Some(system_root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
+            native.extend([system_root.join("System32"), system_root]);
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        return windows_program(settings, name, &native, &path);
     }
-    name.into()
+    Ok(name.into())
 }
 
-/// Looks for `NAME.exe` in every directory, then `NAME.cmd`, in PATH order, so a CLI that starts
-/// today is still the one started. Only regular files in absolute directories count: a relative or
-/// empty PATH entry is never searched, so nothing in the working tree can be started.
-fn find_windows_program(name: &str, directories: &[PathBuf]) -> Option<PathBuf> {
-    ["exe", "cmd"].into_iter().find_map(|extension| {
-        directories
-            .iter()
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(format!("{name}.{extension}")))
-            .find(|candidate| candidate.is_file())
-    })
+/// The full path of the program to start on Windows, or the error for a missing CLI. A miss never
+/// falls back to the bare name: Rust would then search the relative PATH entries skipped here.
+fn windows_program(
+    settings: &Settings,
+    name: &str,
+    native: &[PathBuf],
+    path: &[PathBuf],
+) -> Result<PathBuf> {
+    find_windows_program(name, native, path)
+        .context("program not found")
+        .with_context(|| cannot_start(settings))
+}
+
+/// Looks for `NAME.exe` in the native directories and then along PATH, so a CLI that starts today
+/// is still the one started, and only then for `NAME.cmd` along PATH. Only regular files in absolute
+/// directories count: a relative or empty PATH entry could name a file in the working tree.
+fn find_windows_program(name: &str, native: &[PathBuf], path: &[PathBuf]) -> Option<PathBuf> {
+    let find = |directory: &PathBuf, extension: &str| {
+        let candidate = directory.join(format!("{name}.{extension}"));
+        (directory.is_absolute() && candidate.is_file()).then_some(candidate)
+    };
+    native
+        .iter()
+        .chain(path)
+        .find_map(|directory| find(directory, "exe"))
+        .or_else(|| path.iter().find_map(|directory| find(directory, "cmd")))
+}
+
+fn cannot_start(settings: &Settings) -> String {
+    format!(
+        "cannot start {}; install and authenticate its CLI first",
+        settings.provider.name()
+    )
 }
 
 /// Runs a provider CLI isolated from the repository, feeds it the prompt on
@@ -309,12 +341,7 @@ async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Res
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = command.spawn().with_context(|| {
-        format!(
-            "cannot start {}; install and authenticate its CLI first",
-            settings.provider.name()
-        )
-    })?;
+    let mut child = command.spawn().with_context(|| cannot_start(settings))?;
     let mut stdin = child.stdin.take().context("cannot open provider stdin")?;
     let (written, output) = timeout(settings.timeout, async {
         // Drain output concurrently with writing stdin to avoid pipe deadlocks.
@@ -350,8 +377,9 @@ async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::find_windows_program;
-    use std::{fs, path::PathBuf};
+    use super::{find_windows_program, windows_program};
+    use crate::{Provider, Settings};
+    use std::{fs, path::PathBuf, time::Duration};
     use tempfile::TempDir;
 
     fn directory_with(files: &[&str]) -> TempDir {
@@ -366,7 +394,7 @@ mod tests {
     fn cmd_alone_is_found() {
         let directory = directory_with(&["codex.cmd"]);
         assert_eq!(
-            find_windows_program("codex", &[directory.path().to_path_buf()]),
+            find_windows_program("codex", &[], &[directory.path().to_path_buf()]),
             Some(directory.path().join("codex.cmd"))
         );
     }
@@ -375,7 +403,7 @@ mod tests {
     fn exe_is_preferred_to_cmd_in_the_same_directory() {
         let directory = directory_with(&["codex.exe", "codex.cmd"]);
         assert_eq!(
-            find_windows_program("codex", &[directory.path().to_path_buf()]),
+            find_windows_program("codex", &[], &[directory.path().to_path_buf()]),
             Some(directory.path().join("codex.exe"))
         );
     }
@@ -389,7 +417,7 @@ mod tests {
             exe_later.path().to_path_buf(),
         ];
         assert_eq!(
-            find_windows_program("codex", &directories),
+            find_windows_program("codex", &[], &directories),
             Some(exe_later.path().join("codex.exe"))
         );
     }
@@ -407,11 +435,11 @@ mod tests {
             absolute.path().to_path_buf(),
         ];
         assert_eq!(
-            find_windows_program("codex", &directories),
+            find_windows_program("codex", &[], &directories),
             Some(absolute.path().join("codex.cmd"))
         );
         assert_eq!(
-            find_windows_program("codex", &[PathBuf::new(), relative]),
+            find_windows_program("codex", &[], &[PathBuf::new(), relative]),
             None
         );
     }
@@ -426,7 +454,7 @@ mod tests {
             cmd.path().to_path_buf(),
         ];
         assert_eq!(
-            find_windows_program("codex", &directories),
+            find_windows_program("codex", &[], &directories),
             Some(cmd.path().join("codex.cmd"))
         );
     }
@@ -435,8 +463,50 @@ mod tests {
     fn nothing_found_returns_none() {
         let empty = directory_with(&["codex-helper.cmd"]);
         assert_eq!(
-            find_windows_program("codex", &[empty.path().to_path_buf()]),
+            find_windows_program("codex", &[], &[empty.path().to_path_buf()]),
             None
         );
+    }
+
+    #[test]
+    fn native_exe_is_preferred_to_exe_and_cmd_on_path() {
+        let native = directory_with(&["codex.exe"]);
+        let on_path = directory_with(&["codex.exe", "codex.cmd"]);
+        let cmd_only = directory_with(&["codex.cmd"]);
+        for path in [&on_path, &cmd_only] {
+            assert_eq!(
+                find_windows_program(
+                    "codex",
+                    &[native.path().to_path_buf()],
+                    &[path.path().to_path_buf()]
+                ),
+                Some(native.path().join("codex.exe"))
+            );
+        }
+    }
+
+    #[test]
+    fn program_only_in_a_relative_directory_is_refused_with_install_advice() {
+        // Created in the working directory, so the relative PATH entry really holds the programs.
+        let inside = TempDir::new_in(".").expect("temporary directory in the working directory");
+        let relative = PathBuf::from(inside.path().file_name().expect("directory name"));
+        for (provider, name) in [(Provider::ClaudeCode, "claude"), (Provider::Codex, "codex")] {
+            fs::write(relative.join(format!("{name}.exe")), "").expect("create file");
+            let settings = Settings {
+                provider,
+                model: None,
+                timeout: Duration::from_secs(1),
+                max_diff_bytes: 1,
+            };
+            let error = windows_program(&settings, name, &[], &[PathBuf::new(), relative.clone()])
+                .expect_err("a program in the working tree must not be started");
+            assert_eq!(
+                format!("{error:#}"),
+                format!(
+                    "cannot start {}; install and authenticate its CLI first: program not found",
+                    provider.name()
+                )
+            );
+        }
     }
 }
