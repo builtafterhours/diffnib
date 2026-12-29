@@ -42,10 +42,12 @@ struct Case {
     text: &'static str,
 }
 
-/// The result of `git commit`, and the buffer its editor was given.
+/// The result of `git commit`, and the buffer its editor was given. `buffer` is lossy text for
+/// assertions; `raw` holds the bytes as they were.
 struct Commit {
     output: Output,
     buffer: String,
+    raw: Vec<u8>,
 }
 
 impl Sandbox {
@@ -187,13 +189,18 @@ impl Sandbox {
             command.env("DIFFNIB_SKIP", "1");
         }
         let output = command.output().expect("run git commit");
-        let buffer = fs::read_to_string(&self.capture).unwrap_or_else(|_| {
+        let raw = fs::read(&self.capture).unwrap_or_else(|_| {
             panic!(
                 "the editor was not opened: {}",
                 String::from_utf8_lossy(&output.stderr)
             )
         });
-        Commit { output, buffer }
+        let buffer = String::from_utf8_lossy(&raw).into_owned();
+        Commit {
+            output,
+            buffer,
+            raw,
+        }
     }
 
     /// Runs `git commit` and asserts that it created a commit with the generated subject.
@@ -848,6 +855,17 @@ fn undecodable_diff_over_the_budget_is_abbreviated_within_the_limit() {
         diff.len()
     );
     assert!(diff.contains("Changed files"), "{diff}");
+    // The patch excerpts must be there too, not only the summary: a complete Latin-1 added line
+    // with U+FFFD in place of each byte, and the UTF-8 file's added line intact.
+    let latin1_line = format!("+{}\n", "x\u{FFFD}".repeat(10));
+    assert!(
+        diff.contains(&latin1_line),
+        "a complete Latin-1 added line should be kept:\n{diff}"
+    );
+    assert!(
+        diff.contains("+caf\u{e9}\n"),
+        "the UTF-8 added line should be intact:\n{diff}"
+    );
 }
 
 #[test]
@@ -861,4 +879,47 @@ fn undecodable_staged_file_still_gets_a_generated_subject_on_commit() {
     assert_message_above_help(&buffer, "#");
     assert!(sandbox.provider_started());
     assert_eq!(sandbox.last_subject(), GENERATED);
+}
+
+/// The bytes of Git's verbose footer: from its scissors line to the end of the buffer.
+fn footer_bytes(buffer: &[u8]) -> &[u8] {
+    let at = buffer
+        .windows(SCISSORS.len())
+        .position(|window| window == SCISSORS.as_bytes())
+        .expect("buffer has a scissors line");
+    let line = buffer[..at].iter().rposition(|byte| *byte == b'\n');
+    &buffer[line.map_or(0, |i| i + 1)..]
+}
+
+#[test]
+fn verbose_commit_with_undecodable_staged_file_keeps_git_footer_bytes() {
+    // Git's verbose buffer has its footer after an empty line in both layouts.
+    for args in [&["-v"][..], &["-v", "--cleanup=scissors"][..]] {
+        let sandbox = Sandbox::new();
+        sandbox.install();
+        sandbox.stage("latin1.txt", b"caf\xe9 au lait\n");
+        // Git's own buffer, written without the hook, is the reference for the footer.
+        let reference = sandbox.commit(args, false).raw;
+        let footer = footer_bytes(&reference);
+        assert!(
+            footer.contains(&0xe9),
+            "{args:?}: the footer should hold the raw staged byte"
+        );
+
+        let commit = sandbox.commit(args, true);
+
+        assert!(
+            commit.output.status.success(),
+            "{args:?} commit failed: {}",
+            String::from_utf8_lossy(&commit.output.stderr)
+        );
+        assert!(sandbox.provider_started(), "{args:?}");
+        assert_eq!(sandbox.last_subject(), GENERATED, "{args:?}");
+        // The generated message comes first, then Git's buffer exactly as Git wrote it.
+        assert_eq!(
+            commit.raw,
+            [format!("{GENERATED}\n\n").as_bytes(), &reference].concat(),
+            "{args:?}"
+        );
+    }
 }

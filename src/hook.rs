@@ -7,32 +7,38 @@ const MARKER: &str = "# Installed by DiffNib v1";
 const SCISSORS: &str = "------------------------ >8 ------------------------";
 
 /// Matches as Git does when it cuts the message: marker, one space, the line and nothing else.
-fn is_scissors(line: &str, comment: &str) -> bool {
-    line.strip_prefix(comment)
-        .and_then(|rest| rest.strip_prefix(' '))
-        == Some(SCISSORS)
+fn is_scissors(line: &[u8], comment: &str) -> bool {
+    line.strip_prefix(comment.as_bytes())
+        .and_then(|rest| rest.strip_prefix(b" "))
+        == Some(SCISSORS.as_bytes())
+}
+
+/// A line of only whitespace. A line that is not UTF-8 holds text, so it is not blank.
+fn is_blank(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty())
 }
 
 /// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it
-/// does not, so the user's text is left alone.
-fn is_empty_message(text: &str, comment: &str, cleanup: Option<&str>) -> bool {
-    let starts_blank = text.starts_with('\n');
+/// does not, so the user's text is left alone. The buffer is read as bytes: Git's verbose footer
+/// holds the staged diff, which may not be UTF-8, and the decision needs only markers and blanks.
+fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool {
+    let starts_blank = buffer.starts_with(b"\n");
     // Other cleanup modes keep marker lines in the commit, so one at the top may be the user's
     // subject. Git starts its own text with an empty line.
     let strips_comments = matches!(cleanup, None | Some("default" | "strip"));
-    if !strips_comments && !text.is_empty() && !starts_blank {
+    if !strips_comments && !buffer.is_empty() && !starts_blank {
         return false;
     }
-    let lines: Vec<&str> = text.split('\n').collect();
+    let lines: Vec<&[u8]> = buffer.split(|byte| *byte == b'\n').collect();
     // Recognise Git's footer by its position: Git's own buffer starts with an empty line, and its
     // guidance comment follows the scissors line. Any other scissors line is one more comment, and
     // text below it belongs to the message.
     let footer = lines.windows(2).position(|pair| {
-        starts_blank && is_scissors(pair[0], comment) && pair[1].starts_with(comment)
+        starts_blank && is_scissors(pair[0], comment) && pair[1].starts_with(comment.as_bytes())
     });
     lines[..footer.unwrap_or(lines.len())]
         .iter()
-        .all(|line| line.trim().is_empty() || line.starts_with(comment))
+        .all(|line| is_blank(line) || line.starts_with(comment.as_bytes()))
 }
 
 fn managed(path: &Path) -> bool {
@@ -104,10 +110,14 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let original = fs::read(path).context("cannot read commit message file")?;
-    let text = std::str::from_utf8(&original).context("message file is not UTF-8")?;
     let comment = git::comment_marker()?;
-    // Preserve templates and existing messages; only an empty editor buffer is populated.
-    if !is_empty_message(text, comment, git::config("commit.cleanup")?.as_deref()) {
+    // Preserve templates and existing messages; only an empty editor buffer is populated. The
+    // buffer is never decoded, so a staged file in another encoding cannot block the message.
+    if !is_empty_message(
+        &original,
+        comment,
+        git::config("commit.cleanup")?.as_deref(),
+    ) {
         return Ok(());
     }
     let settings = Settings::load(None, None)?;
