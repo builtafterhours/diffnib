@@ -120,6 +120,9 @@ fn ac01_newer_names_the_latest_release_that_a_commit_lacks() {
     repo.git(&["checkout", "-q", &a]);
     // v1.10.0 is the latest release by number, not by text, and A does not contain it.
     assert_eq!(repo.release_stdout(&["newer"]), "v1.10.0\n");
+    // A commit with an older release's own tag lacks v1.10.0 just the same.
+    repo.git(&["checkout", "-q", "v1.9.9"]);
+    assert_eq!(repo.release_stdout(&["newer"]), "v1.10.0\n");
 }
 
 #[test]

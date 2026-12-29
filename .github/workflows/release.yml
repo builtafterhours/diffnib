@@ -64,12 +64,6 @@ jobs:
           BUMP: ${{ inputs.bump || 'next' }}
         run: |
           git fetch --force --tags origin
-          if [ "$PUBLISH" = true ] && [ "$BUMP" != major ] && \
-            git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "This commit has already been released"
-            echo "release=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           if [ "$PUBLISH" = true ]; then
             newer_tag="$(python3 scripts/release_version.py newer)"
             if [ -n "$newer_tag" ]; then
@@ -77,6 +71,12 @@ jobs:
               echo "release=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
+          fi
+          if [ "$PUBLISH" = true ] && [ "$BUMP" != major ] && \
+            git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "This commit has already been released"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           version="$(python3 scripts/release_version.py next --bump "$BUMP")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
