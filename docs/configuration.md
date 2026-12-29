@@ -401,7 +401,8 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
   reused messages, amend and rebase messages are preserved, with no provider call.
 - Initial commits, deletions, and binary-file summaries work through Git's own
   cached diff. External diff helpers and text conversion drivers are disabled.
-  Oversized diffs are automatically abbreviated rather than blocking generation.
+  The whole staged change is read even when `diff.relative` is set and `generate`
+  runs in a subdirectory. Oversized diffs are automatically abbreviated rather than blocking generation.
   Staged text that is not valid UTF-8, such as a Latin-1 file, is still sent: each
   undecodable byte in the patch and file summary is replaced with U+FFFD. The
   `maxDiffBytes` budget counts the text after that replacement, and the repository
