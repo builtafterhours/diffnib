@@ -7,7 +7,10 @@ use std::{
     ffi::OsStr,
     fs,
     io::Write,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -19,6 +22,8 @@ const PROVIDER_JSON: &str =
     r#"{"is_error":false,"subtype":"success","result":"Generated subject"}"#;
 /// Git's verbose-commit separator; everything from this line down is Git's diff.
 const SCISSORS: &str = "------------------------ >8 ------------------------";
+/// The committer identity the sandbox configures; `commit -s` writes it in its sign-off.
+const COMMITTER: &str = "DiffNib Test <test@example.invalid>";
 
 /// One throwaway world: home, Git config, stand-ins on PATH and a repository.
 struct Sandbox {
@@ -242,6 +247,43 @@ impl Sandbox {
         commit.buffer
     }
 
+    /// Git's own buffer for `git commit args`, with the hook skipped. The editor copies the buffer
+    /// and then fails, so Git aborts and the staged change stays for the next commit. A `commit -s`
+    /// buffer cannot be read from a normal commit: Git ignores the sign-off when it checks for an
+    /// empty message, so it would abort without an editor run that keeps the buffer.
+    fn git_buffer(&self, args: &[&str]) -> Commit {
+        let _ = fs::remove_file(&self.capture);
+        let editor = self.bin.join("abort-editor");
+        write_script(
+            &editor,
+            &format!("cp \"$1\" '{}'\nexit 1\n", self.capture.display()),
+        );
+        let output = self
+            .command("git")
+            .arg("commit")
+            .args(args)
+            .env("GIT_EDITOR", &editor)
+            .env("DIFFNIB_SKIP", "1")
+            .output()
+            .expect("run git commit");
+        assert!(
+            !output.status.success(),
+            "git commit {args:?} should abort so nothing is committed"
+        );
+        let raw = fs::read(&self.capture).unwrap_or_else(|_| {
+            panic!(
+                "the editor was not opened: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        let buffer = String::from_utf8_lossy(&raw).into_owned();
+        Commit {
+            output,
+            buffer,
+            raw,
+        }
+    }
+
     /// Adds a commit to the current branch whose message is `message` exactly as given. It is written
     /// straight to the object database, so Git does not re-encode it, and no `encoding` header is set.
     fn commit_raw_message(&self, message: &[u8]) {
@@ -374,6 +416,23 @@ fn assert_message_above_help(buffer: &str, marker: &str) {
     );
 }
 
+/// Git's sign-off line for `identity`, with its line ending.
+fn sign_off_line(identity: &str) -> String {
+    format!("Signed-off-by: {identity}\n")
+}
+
+/// Asserts that the generated message opens the buffer and Git's sign-off for `identity` follows it.
+fn assert_message_above_sign_off(buffer: &str, identity: &str) {
+    assert!(
+        buffer.starts_with(&format!("{GENERATED}\n")),
+        "buffer should open with the generated message:\n{buffer}"
+    );
+    assert!(
+        buffer.contains(&format!("\n{}", sign_off_line(identity))),
+        "Git's sign-off should follow the message:\n{buffer}"
+    );
+}
+
 /// The buffer from Git's scissors line to its end, including the comment marker on that line.
 fn from_scissors(buffer: &str) -> &str {
     let at = buffer.find(SCISSORS).expect("buffer has a scissors line");
@@ -479,6 +538,282 @@ fn commit_verbose_config_gives_hook_the_same_verbose_buffer() {
 }
 
 #[test]
+fn signed_off_commit_fills_message_above_git_sign_off() {
+    type Settings = &'static [(&'static str, &'static str)];
+    // Each case: the committer's name as bytes, the Git settings and the commit arguments. The
+    // sign-off names the committer, not --author. A name may hold accents, double spaces or, with
+    // i18n.commitEncoding=ISO-8859-1, bytes that are not UTF-8, so the sign-off is compared as bytes.
+    let cases: [(&[u8], Settings, &[&str]); 5] = [
+        (b"DiffNib Test", &[], &["-s"]),
+        ("Zoë  Tést".as_bytes(), &[], &["-s"]),
+        (
+            b"Jos\xe9",
+            &[("i18n.commitEncoding", "ISO-8859-1")],
+            &["-s"],
+        ),
+        (b"DiffNib Test", &[("commit.status", "false")], &["-s"]),
+        (
+            b"DiffNib Test",
+            &[],
+            &["-s", "--author=Other <other@example.invalid>"],
+        ),
+    ];
+    for (name, settings, args) in cases {
+        let sandbox = Sandbox::new();
+        for (key, value) in settings {
+            sandbox.set_config(key, value);
+        }
+        // Git's name is set as its own bytes, which need not be UTF-8.
+        let set = sandbox
+            .command("git")
+            .args(["config", "--local", "user.name"])
+            .arg(OsStr::from_bytes(name))
+            .status()
+            .expect("set the committer name");
+        assert!(set.success());
+        sandbox.install();
+        sandbox.stage("a.txt", "change\n");
+        let mut identity = name.to_vec();
+        identity.extend_from_slice(b" <test@example.invalid>");
+        let mut sign_off = b"\nSigned-off-by: ".to_vec();
+        sign_off.extend_from_slice(&identity);
+        sign_off.push(b'\n');
+
+        let commit = sandbox.commit(args, true);
+
+        assert!(
+            commit.output.status.success(),
+            "{name:?}: commit failed: {}",
+            String::from_utf8_lossy(&commit.output.stderr)
+        );
+        assert!(
+            commit.raw.starts_with(format!("{GENERATED}\n").as_bytes()),
+            "{name:?}: the generated message must open the buffer:\n{}",
+            commit.buffer
+        );
+        assert!(
+            commit
+                .raw
+                .windows(sign_off.len())
+                .any(|window| window == sign_off),
+            "{name:?}: Git's sign-off must be kept byte for byte:\n{}",
+            commit.buffer
+        );
+        if settings.contains(&("commit.status", "false")) {
+            // With commit.status off, nothing follows the sign-off.
+            assert!(
+                commit.raw.ends_with(&sign_off),
+                "{name:?}:\n{}",
+                commit.buffer
+            );
+        }
+        assert!(sandbox.provider_started(), "{name:?}: provider must run");
+        assert_eq!(sandbox.last_subject(), GENERATED, "{name:?}");
+        // Git's trailer parser reads the sign-off; valueonly ends each value with a blank line.
+        let trailer = sandbox
+            .command("git")
+            .args([
+                "log",
+                "-1",
+                "--format=%(trailers:key=Signed-off-by,valueonly)",
+            ])
+            .output()
+            .expect("run git log");
+        assert!(trailer.status.success());
+        assert_eq!(
+            trailer.stdout.trim_ascii_end(),
+            identity.as_slice(),
+            "{name:?}: Git must read the committer's sign-off as a trailer"
+        );
+    }
+}
+
+#[test]
+fn marker_that_begins_a_sign_off_still_fills_plain_and_signed_off_commits() {
+    // A marker that holds a letter counts only as a whole comment line. Git's own lines under
+    // it, the help text here, must still be recognised for a plain commit and for a signed-off one.
+    // With whitespace cleanup Git keeps the help text in the saved message, so the trailer is
+    // checked by the other cases, not here.
+    let cases: [(&str, &str, &[&str]); 4] = [
+        ("core.commentChar", "S", &[]),
+        ("core.commentChar", "S", &["-s"]),
+        ("core.commentString", "Signed-", &[]),
+        ("core.commentString", "Signed-", &["-s"]),
+    ];
+    for (key, marker, args) in cases {
+        let sandbox = Sandbox::new();
+        if key == "core.commentString" && !sandbox.git_reads_comment_string() {
+            continue;
+        }
+        sandbox.set_config(key, marker);
+        sandbox.set_config("commit.cleanup", "whitespace");
+        sandbox.install();
+        sandbox.stage("a.txt", "change\n");
+
+        let buffer = sandbox.assert_committed(args);
+
+        assert!(
+            buffer.starts_with(&format!("{GENERATED}\n")),
+            "{marker} {args:?}:\n{buffer}"
+        );
+        assert!(
+            buffer.contains(&format!("\n{marker} Please enter")),
+            "{marker} {args:?}:\n{buffer}"
+        );
+        if args.contains(&"-s") {
+            assert!(
+                buffer.contains(&format!("\n{}", sign_off_line(COMMITTER))),
+                "{marker} {args:?}: Git's sign-off must be kept:\n{buffer}"
+            );
+        }
+        assert!(
+            sandbox.provider_started(),
+            "{marker} {args:?}: provider must run"
+        );
+        assert_eq!(sandbox.last_subject(), GENERATED, "{marker} {args:?}");
+    }
+}
+
+#[test]
+fn signed_off_verbose_commit_fills_message_and_keeps_git_footer() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    sandbox.stage("a.txt", "change\n");
+    let reference = sandbox.git_buffer(&["-s", "-v"]).buffer;
+
+    let buffer = sandbox.assert_committed(&["-s", "-v"]);
+
+    assert_message_above_sign_off(&buffer, COMMITTER);
+    assert!(from_scissors(&buffer).contains("+change"));
+    assert_eq!(from_scissors(&buffer), from_scissors(&reference));
+    assert_eq!(sandbox.last_subject(), GENERATED);
+}
+
+#[test]
+fn signed_off_buffer_with_other_text_is_kept_and_provider_not_started() {
+    type Change = fn(&str) -> String;
+    type Settings = &'static [(&'static str, &'static str)];
+    // Each case: the Git settings, the commit arguments that give Git's real buffer, and how that
+    // buffer is changed. Each changed buffer must differ from the plain `commit -s` buffer, so no
+    // replace is a no-op.
+    let none: Settings = &[];
+    // A comment character that begins "Signed-off-by", with whitespace cleanup, which keeps
+    // comment lines: the sign-off lines then look like comments unless they are told apart.
+    let overlap: Settings = &[("core.commentChar", "S"), ("commit.cleanup", "whitespace")];
+    let signed: Settings = &[
+        ("core.commentString", "Signed-"),
+        ("commit.cleanup", "whitespace"),
+    ];
+    let signed_off_by: Settings = &[
+        ("core.commentString", "Signed-off-by:"),
+        ("commit.cleanup", "whitespace"),
+    ];
+    let reviewed: Settings = &[("core.commentString", "Reviewed-")];
+    let other_sign_off: &[&str] = &[
+        "-s",
+        "--trailer",
+        "Signed-off-by: Other <other@example.invalid>",
+    ];
+    let cases: [(&str, Settings, &[&str], Change); 8] = [
+        ("subject above the sign-off", none, &["-s"], |git| {
+            format!("Fix the parser\n{git}")
+        }),
+        (
+            "second trailer directly below the sign-off",
+            none,
+            &[
+                "-s",
+                "--trailer",
+                "Reviewed-by: Reviewer <reviewer@example.invalid>",
+            ],
+            |git| git.to_owned(),
+        ),
+        (
+            "sign-off by someone else in its place",
+            none,
+            &["-s"],
+            |git| {
+                git.replacen(
+                    &sign_off_line(COMMITTER),
+                    &sign_off_line("Other <other@example.invalid>"),
+                    1,
+                )
+            },
+        ),
+        (
+            "text after the blank line below the sign-off",
+            none,
+            &["-s"],
+            |git| {
+                let sign_off = sign_off_line(COMMITTER);
+                git.replacen(
+                    &format!("{sign_off}\n"),
+                    &format!("{sign_off}\nBody text\n"),
+                    1,
+                )
+            },
+        ),
+        (
+            "another sign-off under a comment character that begins it",
+            overlap,
+            other_sign_off,
+            |git| git.to_owned(),
+        ),
+        (
+            "another sign-off under a marker that begins it and ends in punctuation",
+            signed,
+            other_sign_off,
+            |git| git.to_owned(),
+        ),
+        (
+            "another sign-off under a marker that is its whole key",
+            signed_off_by,
+            other_sign_off,
+            |git| git.to_owned(),
+        ),
+        (
+            "another trailer under a marker that begins it",
+            reviewed,
+            &["--trailer", "Reviewed-by: Other <other@example.invalid>"],
+            |git| git.to_owned(),
+        ),
+    ];
+    for (name, settings, args, change) in cases {
+        let sandbox = Sandbox::new();
+        // Git before 2.45 ignores core.commentString, so the marker would not overlap.
+        if settings.iter().any(|(key, _)| *key == "core.commentString")
+            && !sandbox.git_reads_comment_string()
+        {
+            continue;
+        }
+        for (key, value) in settings {
+            sandbox.set_config(key, value);
+        }
+        sandbox.install();
+        sandbox.stage("a.txt", "change\n");
+        let plain = sandbox.git_buffer(&["-s"]).buffer;
+        let git_text = sandbox.git_buffer(args).buffer;
+        let prepared = change(&git_text);
+        assert_ne!(prepared, plain, "{name}: the case must change Git's buffer");
+        let file = sandbox.path("prepared-message");
+        fs::write(&file, &prepared).expect("write prepared message");
+
+        let output = sandbox.run_hook(&file);
+
+        assert!(output.status.success(), "{name}: hook failed");
+        assert_eq!(
+            fs::read_to_string(&file).expect("read message"),
+            prepared,
+            "{name}: the user's text must not be changed"
+        );
+        assert!(
+            !sandbox.provider_started(),
+            "{name}: provider must not run for a message the user wrote"
+        );
+    }
+}
+
+#[test]
 fn user_text_above_git_text_is_kept_and_provider_not_started() {
     let cases = [
         Case {
@@ -517,6 +852,13 @@ fn user_text_above_git_text_is_kept_and_provider_not_started() {
             commit_args: &["-v"],
             text: "# ------------------------ >8 ------------------------ \nFix the parser\n",
         },
+        Case {
+            // A line of the user's text that begins with the comment character is not a comment.
+            name: "user text beginning with the comment character",
+            settings: &[("core.commentChar", "S"), ("commit.cleanup", "whitespace")],
+            commit_args: &[],
+            text: "\nSubject line\n",
+        },
     ];
     for Case {
         name,
@@ -531,8 +873,10 @@ fn user_text_above_git_text_is_kept_and_provider_not_started() {
         }
         sandbox.install();
         sandbox.stage("a.txt", "change\n");
-        // Git's real buffer for this setting, with the user's own message placed above it.
-        let git_text = sandbox.commit(commit_args, false).buffer;
+        // Git's real buffer for this setting, with the user's own message placed above it. The
+        // buffer comes from an editor that fails: with some settings Git would commit a non-empty
+        // buffer, and the staged change the hook needs would be gone.
+        let git_text = sandbox.git_buffer(commit_args).buffer;
         let prepared = format!("{text}{git_text}");
         let file = sandbox.path("prepared-message");
         fs::write(&file, &prepared).expect("write prepared message");

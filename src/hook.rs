@@ -14,6 +14,21 @@ fn is_scissors(line: &[u8], comment: &str) -> bool {
         == Some(SCISSORS.as_bytes())
 }
 
+/// Whether a line is surely a comment. A marker holding a letter or digit, as `S` or `Signed-` does,
+/// may also begin a line of text such as the trailer "Signed-off-by: ...". Git follows its marker
+/// with a space, a tab or nothing, so only such a line counts. If the marker holds a colon too, it
+/// may be a trailer's whole key, which leaves no way to tell the two apart: no line counts.
+/// Other markers, such as `#`, match any line that begins with them.
+fn is_comment_line(line: &[u8], comment: &str) -> bool {
+    let Some(rest) = line.strip_prefix(comment.as_bytes()) else {
+        return false;
+    };
+    if !comment.contains(|c: char| c.is_ascii_alphanumeric()) {
+        return true;
+    }
+    !comment.contains(':') && matches!(rest.first(), None | Some(b' ' | b'\t'))
+}
+
 /// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it
 /// does not, so the user's text is left alone. Every line above Git's footer must be UTF-8 and
 /// blank or a comment. The footer is not inspected: its diff may hold a file in another encoding.
@@ -30,12 +45,40 @@ fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool
     // guidance comment follows the scissors line. Any other scissors line is one more comment, and
     // text below it belongs to the message.
     let footer = lines.windows(2).position(|pair| {
-        starts_blank && is_scissors(pair[0], comment) && pair[1].starts_with(comment.as_bytes())
+        starts_blank && is_scissors(pair[0], comment) && is_comment_line(pair[1], comment)
     });
     lines[..footer.unwrap_or(lines.len())].iter().all(|line| {
         std::str::from_utf8(line)
-            .is_ok_and(|text| text.trim().is_empty() || text.starts_with(comment))
+            .is_ok_and(|text| text.trim().is_empty() || is_comment_line(line, comment))
     })
+}
+
+/// The start of the sign-off `commit -s` gives an empty message: two blank lines, then the trailer.
+const SIGN_OFF_START: &[u8] = b"\n\nSigned-off-by: ";
+
+/// Whether the buffer is Git's empty message with only the committer's own sign-off, as
+/// `commit -s` writes it: the sign-off line is `identity` byte for byte, and what follows it is
+/// nothing or starts with a blank line and passes `is_empty_message`. Git is asked for the
+/// identity only when the buffer starts as such a sign-off does, so other commits never reach it.
+/// Another sign-off, a trailer under it or any other text makes the buffer the user's.
+fn is_signed_off_empty_message(
+    buffer: &[u8],
+    comment: &str,
+    cleanup: Option<&str>,
+    identity: impl FnOnce() -> Result<Vec<u8>>,
+) -> bool {
+    let Some(rest) = buffer.strip_prefix(SIGN_OFF_START) else {
+        return false;
+    };
+    // An identity Git cannot give leaves the buffer alone, like any other doubt.
+    let Ok(mut line) = identity() else {
+        return false;
+    };
+    line.push(b'\n');
+    let Some(after) = rest.strip_prefix(line.as_slice()) else {
+        return false;
+    };
+    (after.is_empty() || after.starts_with(b"\n")) && is_empty_message(after, comment, cleanup)
 }
 
 fn managed(path: &Path) -> bool {
@@ -147,13 +190,14 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
     }
     let original = fs::read(path).context("cannot read commit message file")?;
     let comment = git::comment_marker()?;
-    // Preserve templates and existing messages; only an empty editor buffer is populated. The
-    // whole buffer is not decoded: a verbose footer may hold a staged file in another encoding.
-    if !is_empty_message(
-        &original,
-        comment,
-        git::config("commit.cleanup")?.as_deref(),
-    ) {
+    // Preserve templates and existing messages; only an empty editor buffer is populated, or one
+    // holding only the committer's sign-off from `commit -s`. The whole buffer is not decoded: a
+    // verbose footer may hold a staged file in another encoding.
+    let cleanup = git::config("commit.cleanup")?;
+    let cleanup = cleanup.as_deref();
+    if !is_empty_message(&original, comment, cleanup)
+        && !is_signed_off_empty_message(&original, comment, cleanup, git::committer_identity)
+    {
         return Ok(());
     }
     let settings = Settings::load(None, None)?;

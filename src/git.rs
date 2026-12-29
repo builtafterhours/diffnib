@@ -147,6 +147,20 @@ pub fn path(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The committer as `commit -s` writes it in a sign-off: `Name <email>`, as the bytes Git writes.
+/// The name may not be UTF-8 (Git writes a Latin-1 name in its own bytes), so these are not decoded.
+/// `git var` adds the date and zone after the email, which the sign-off does not have, so they are
+/// dropped.
+pub fn committer_identity() -> Result<Vec<u8>> {
+    let mut ident = run(&["var", "GIT_COMMITTER_IDENT"])?;
+    let end = ident
+        .iter()
+        .rposition(|byte| *byte == b'>')
+        .context("Git gave no committer identity")?;
+    ident.truncate(end + 1);
+    Ok(ident)
+}
+
 pub struct StagedDiff {
     pub text: String,
     pub truncated: bool,
