@@ -6,9 +6,10 @@
 use std::{
     ffi::OsStr,
     fs,
+    io::{BufRead, BufReader},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 use tempfile::TempDir;
 
@@ -1348,4 +1349,61 @@ fn install_without_api_model_need_does_not_warn() {
             case.name
         );
     }
+}
+
+#[test]
+fn stderr_closed_before_the_warning_does_not_fail_install() {
+    let sandbox = Sandbox::new();
+    let mut child = sandbox
+        .command(DIFFNIB)
+        .args(["install", "--provider", "anthropic"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn diffnib install");
+    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = stderr.read_line(&mut line).expect("read install output");
+        assert!(read > 0, "install ended before reporting the hook");
+        if line.starts_with("diffnib: installed ") {
+            break;
+        }
+    }
+    // The warning comes after this line, with no model set; the reader is gone before it is written.
+    drop(stderr);
+    let status = child.wait().expect("wait for diffnib install");
+    assert!(
+        status.success(),
+        "install should exit 0 when stderr closes after the hook is reported, got {status}"
+    );
+    assert!(
+        sandbox.hook_path().exists(),
+        "the hook should be installed before the warning is written"
+    );
+}
+
+#[test]
+fn stderr_closed_before_the_uninstall_message_does_not_fail_uninstall() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    // The pipe's reader is gone before diffnib starts, so its message after the removal cannot be
+    // written. A closed descriptor would not do: Rust reopens standard descriptors on /dev/null.
+    let (reader, writer) = std::io::pipe().expect("create pipe");
+    drop(reader);
+    let output = sandbox
+        .command(DIFFNIB)
+        .arg("uninstall")
+        .stderr(Stdio::from(writer))
+        .output()
+        .expect("run diffnib uninstall");
+    assert!(
+        output.status.success(),
+        "uninstall should exit 0 when stderr is closed, got {}",
+        output.status
+    );
+    assert!(
+        !sandbox.hook_path().exists(),
+        "the hook should be removed before the message is written"
+    );
 }
