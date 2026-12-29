@@ -36,6 +36,8 @@ struct Case {
     name: &'static str,
     settings: &'static [(&'static str, &'static str)],
     commit_args: &'static [&'static str],
+    /// What is above Git's own text when the hook runs.
+    text: &'static str,
 }
 
 /// The result of `git commit`, and the buffer its editor was given.
@@ -79,7 +81,7 @@ impl Sandbox {
             provider_marker,
             root,
         };
-        sandbox.git(&["init", "-q"]);
+        sandbox.git(&["init", "-q", "--template="]);
         sandbox.git(&["config", "user.name", "DiffNib Test"]);
         sandbox.git(&["config", "user.email", "test@example.invalid"]);
         sandbox.stage("base.txt", "base\n");
@@ -95,16 +97,22 @@ impl Sandbox {
             std::env::var("PATH").unwrap_or_default()
         );
         let mut command = Command::new(program);
+        // Inherited Git settings (command-scope configuration, repository paths, templates) would
+        // point the test at something outside the sandbox.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
         command
             .current_dir(&self.repo)
             .env("HOME", &self.home)
             .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("LC_ALL", "C")
             .env("PATH", path)
-            .env_remove("DIFFNIB_SKIP")
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
+            .env_remove("DIFFNIB_SKIP");
         command
     }
 
@@ -181,6 +189,16 @@ impl Sandbox {
             .expect("run diffnib hook")
     }
 
+    /// Whether the installed Git reads core.commentString; versions before 2.45 ignore it.
+    fn git_reads_comment_string(&self) -> bool {
+        let version = self.git(&["version"]);
+        let mut parts = version
+            .trim_start_matches("git version ")
+            .split('.')
+            .map(|part| part.trim().parse::<u32>().unwrap_or(0));
+        (parts.next(), parts.next()) >= (Some(2), Some(45))
+    }
+
     fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }
@@ -236,16 +254,24 @@ fn auto_comment_char_fills_message_above_git_help_text() {
 
 #[test]
 fn comment_string_fills_message_above_git_help_text() {
-    let sandbox = Sandbox::new();
-    sandbox.set_config("core.commentString", "//");
-    sandbox.install();
-    sandbox.stage("a.txt", "change\n");
+    // Git keeps trailing whitespace, so "auto " is a marker of its own and not "auto".
+    for value in ["//", "// ", "auto ", "  "] {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("core.commentString", value);
+        sandbox.install();
+        sandbox.stage("a.txt", "change\n");
+        let marker = if sandbox.git_reads_comment_string() {
+            value
+        } else {
+            "#"
+        };
 
-    let buffer = sandbox.assert_committed(&[]);
+        let buffer = sandbox.assert_committed(&[]);
 
-    assert_message_above_help(&buffer, "//");
-    assert!(sandbox.provider_started());
-    assert_eq!(sandbox.last_subject(), GENERATED);
+        assert_message_above_help(&buffer, marker);
+        assert!(sandbox.provider_started(), "{value:?}: provider must run");
+        assert_eq!(sandbox.last_subject(), GENERATED, "{value:?}");
+    }
 }
 
 #[test]
@@ -286,22 +312,44 @@ fn user_text_above_git_text_is_kept_and_provider_not_started() {
             name: "auto",
             settings: &[("core.commentChar", "auto")],
             commit_args: &[],
+            text: "Fix the parser\n",
         },
         Case {
             name: "//",
             settings: &[("core.commentString", "//")],
             commit_args: &[],
+            text: "Fix the parser\n",
         },
         Case {
             name: "verbose",
             settings: &[],
             commit_args: &["-v"],
+            text: "Fix the parser\n",
+        },
+        Case {
+            name: "only the trimmed marker",
+            settings: &[("core.commentString", "// ")],
+            commit_args: &[],
+            text: "//example\n",
+        },
+        Case {
+            name: "scissors lookalike without Git's space",
+            settings: &[],
+            commit_args: &["-v"],
+            text: "#------------------------ >8 ------------------------\nFix the parser\n",
+        },
+        Case {
+            name: "scissors lookalike with trailing space",
+            settings: &[],
+            commit_args: &["-v"],
+            text: "# ------------------------ >8 ------------------------ \nFix the parser\n",
         },
     ];
     for Case {
         name,
         settings,
         commit_args,
+        text,
     } in cases
     {
         let sandbox = Sandbox::new();
@@ -312,7 +360,7 @@ fn user_text_above_git_text_is_kept_and_provider_not_started() {
         sandbox.stage("a.txt", "change\n");
         // Git's real buffer for this setting, with the user's own message placed above it.
         let git_text = sandbox.commit(commit_args, false).buffer;
-        let prepared = format!("Fix the parser\n{git_text}");
+        let prepared = format!("{text}{git_text}");
         let file = sandbox.path("prepared-message");
         fs::write(&file, &prepared).expect("write prepared message");
 
@@ -349,25 +397,76 @@ fn default_and_semicolon_comment_chars_still_fill_message() {
 }
 
 #[test]
-fn last_comment_setting_wins_as_it_does_in_git() {
-    // Git takes whichever of core.commentChar and core.commentString was set last.
+fn comment_marker_is_the_one_the_installed_git_uses() {
+    // From 2.45 Git takes whichever of core.commentChar and core.commentString was set last. Before
+    // that it reads only core.commentChar, which its documentation suggests setting as a fallback.
+    // Each case: settings in order, then the marker from 2.45 and the marker before it.
+    let (character, string) = ("core.commentChar", "core.commentString");
     let cases = [
-        (
-            ("core.commentChar", ";"),
-            ("core.commentString", "//"),
-            "//",
-        ),
-        (("core.commentString", "//"), ("core.commentChar", ";"), ";"),
+        ([(character, ";"), (string, "//")], "//", ";"),
+        ([(string, "//"), (character, ";")], ";", ";"),
+        ([(character, "auto"), (string, "//")], "//", "#"),
+        ([(string, "//"), (character, "auto")], "#", "#"),
+        ([(character, ";"), (string, "AUTO")], "#", ";"),
     ];
-    for (first, second, marker) in cases {
+    for (settings, current, before_2_45) in cases {
         let sandbox = Sandbox::new();
-        sandbox.set_config(first.0, first.1);
-        sandbox.set_config(second.0, second.1);
+        for (key, value) in settings {
+            sandbox.set_config(key, value);
+        }
         sandbox.install();
         sandbox.stage("a.txt", "change\n");
+        let marker = if sandbox.git_reads_comment_string() {
+            current
+        } else {
+            before_2_45
+        };
 
         let buffer = sandbox.assert_committed(&[]);
 
         assert_message_above_help(&buffer, marker);
     }
+}
+
+#[test]
+fn auto_after_another_comment_char_fills_message() {
+    let sandbox = Sandbox::new();
+    fs::write(&sandbox.gitconfig, "[core]\n\tcommentChar = \";\"\n").expect("global Git config");
+    sandbox.set_config("core.commentChar", "auto");
+    sandbox.install();
+    sandbox.stage("a.txt", "change\n");
+
+    let buffer = sandbox.assert_committed(&[]);
+
+    assert_message_above_help(&buffer, "#");
+}
+
+#[test]
+fn sandbox_ignores_git_settings_from_the_environment() {
+    // Run one of the tests above in a process whose Git environment points outside its sandbox, at
+    // a hook that DiffNib would be free to replace.
+    let outside = TempDir::new().expect("temporary directory");
+    let hook = outside.path().join("prepare-commit-msg");
+    let sentinel = "#!/bin/sh\n# Installed by DiffNib v1\n: sentinel\n";
+    fs::write(&hook, sentinel).expect("write sentinel hook");
+
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "auto_comment_char_fills_message_above_git_help_text",
+        ])
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", outside.path())
+        .env("GIT_DIR", outside.path())
+        .env("GIT_TEMPLATE_DIR", outside.path())
+        .output()
+        .expect("run the test binary");
+
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("1 passed"), "{report}");
+    assert_eq!(fs::read_to_string(&hook).expect("read hook"), sentinel);
+    let entries = fs::read_dir(outside.path()).expect("list directory");
+    assert_eq!(entries.count(), 1, "nothing else may be written there");
 }

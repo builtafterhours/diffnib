@@ -381,8 +381,8 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
 ```
 
 - Only empty/comment-only buffers with no Git message source are populated.
-  Comments are recognised with the marker Git uses: `core.commentString`, or
-  `core.commentChar` (whichever is set last; `auto` means `#`). For `commit -v`,
+  Comments are recognised with the marker the installed Git uses, from
+  `core.commentChar` or `core.commentString` (Git 2.45 and later). For `commit -v`,
   only the text above Git's scissors line is checked, and the diff below it is
   kept as written. Explicit `-m`/`-F` messages, templates, merge/squash messages,
   reused messages, amend and rebase messages are preserved, with no provider call.

@@ -6,9 +6,11 @@ const MARKER: &str = "# Installed by DiffNib v1";
 /// Git's line separating the message from the diff it appends for a verbose commit.
 const SCISSORS: &str = "------------------------ >8 ------------------------";
 
+/// Matches as Git does when it cuts the message: marker, one space, the line and nothing else.
 fn is_scissors(line: &str, comment: &str) -> bool {
     line.strip_prefix(comment)
-        .is_some_and(|rest| rest.trim() == SCISSORS)
+        .and_then(|rest| rest.strip_prefix(' '))
+        == Some(SCISSORS)
 }
 
 fn managed(path: &Path) -> bool {
@@ -85,9 +87,9 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
     // Preserve templates and existing messages; only an empty editor buffer is populated.
     // For a verbose commit, only the text above the scissors line is the message.
     if text
-        .lines()
-        .take_while(|line| !is_scissors(line, &comment))
-        .any(|line| !line.trim().is_empty() && !line.starts_with(&comment))
+        .split('\n')
+        .take_while(|line| !is_scissors(line, comment))
+        .any(|line| !line.trim().is_empty() && !line.starts_with(comment))
     {
         return Ok(());
     }
