@@ -3,6 +3,37 @@ use anyhow::{Context, Result, bail};
 use std::{fs, io::Write, path::Path};
 
 const MARKER: &str = "# Installed by DiffNib v1";
+/// Git's line separating the message from the diff it appends for a verbose commit.
+const SCISSORS: &str = "------------------------ >8 ------------------------";
+
+/// Matches as Git does when it cuts the message: marker, one space, the line and nothing else.
+fn is_scissors(line: &str, comment: &str) -> bool {
+    line.strip_prefix(comment)
+        .and_then(|rest| rest.strip_prefix(' '))
+        == Some(SCISSORS)
+}
+
+/// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it
+/// does not, so the user's text is left alone.
+fn is_empty_message(text: &str, comment: &str, cleanup: Option<&str>) -> bool {
+    let starts_blank = text.starts_with('\n');
+    // Other cleanup modes keep marker lines in the commit, so one at the top may be the user's
+    // subject. Git starts its own text with an empty line.
+    let strips_comments = matches!(cleanup, None | Some("default" | "strip"));
+    if !strips_comments && !text.is_empty() && !starts_blank {
+        return false;
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    // Recognise Git's footer by its position: Git's own buffer starts with an empty line, and its
+    // guidance comment follows the scissors line. Any other scissors line is one more comment, and
+    // text below it belongs to the message.
+    let footer = lines.windows(2).position(|pair| {
+        starts_blank && is_scissors(pair[0], comment) && pair[1].starts_with(comment)
+    });
+    lines[..footer.unwrap_or(lines.len())]
+        .iter()
+        .all(|line| line.trim().is_empty() || line.starts_with(comment))
+}
 
 fn managed(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|s| s.lines().nth(1) == Some(MARKER))
@@ -74,12 +105,9 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
     }
     let original = fs::read(path).context("cannot read commit message file")?;
     let text = std::str::from_utf8(&original).context("message file is not UTF-8")?;
-    let comment = git::config("core.commentChar")?.unwrap_or_else(|| "#".into());
+    let comment = git::comment_marker()?;
     // Preserve templates and existing messages; only an empty editor buffer is populated.
-    if text
-        .lines()
-        .any(|line| !line.trim().is_empty() && !line.starts_with(&comment))
-    {
+    if !is_empty_message(text, comment, git::config("commit.cleanup")?.as_deref()) {
         return Ok(());
     }
     let settings = Settings::load(None, None)?;

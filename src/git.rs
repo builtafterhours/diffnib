@@ -1,7 +1,16 @@
 use anyhow::{Context, Result, bail};
-use std::{collections::HashMap, path::PathBuf, process::Command, sync::OnceLock};
+use std::{
+    collections::HashMap,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::OnceLock,
+};
 
-static CONFIG: OnceLock<std::result::Result<HashMap<String, String>, String>> = OnceLock::new();
+type Snapshot<T> = OnceLock<std::result::Result<T, String>>;
+
+static CONFIG: Snapshot<HashMap<String, String>> = OnceLock::new();
+static COMMENT: Snapshot<String> = OnceLock::new();
 
 pub fn output(args: &[&str]) -> Result<String> {
     let output = Command::new("git")
@@ -26,31 +35,92 @@ pub fn config(key: &str) -> Result<Option<String>> {
     Ok(values.get(&key.to_ascii_lowercase()).cloned())
 }
 
-fn load_config() -> Result<HashMap<String, String>> {
-    // Let Git resolve scopes/includes/command overrides, then reuse one snapshot.
+/// The marker the installed Git puts before its own comment lines, byte for byte.
+pub fn comment_marker() -> Result<&'static str> {
+    COMMENT
+        .get_or_init(|| load_comment_marker().map_err(|error| error.to_string()))
+        .as_deref()
+        .map_err(|message| anyhow::anyhow!("{message}"))
+}
+
+fn load_comment_marker() -> Result<String> {
+    let mut settings = config_values("^core\\.comment(char|string)$")?;
+    let is_auto = |(_, value): &(String, String)| value.eq_ignore_ascii_case("auto");
+    if settings.iter().any(is_auto) {
+        // Git before 2.45 ignores core.commentString; later the last of the two settings wins.
+        if commented(&["-c", "core.commentString=//"])? != "//" {
+            settings.retain(|(key, _)| key == "core.commentchar");
+        }
+        // A commit whose message is still empty resolves "auto" to "#". stripspace may instead
+        // report an earlier setting, so do not ask it.
+        if settings.last().is_some_and(is_auto) {
+            return Ok("#".into());
+        }
+    }
+    // Ask Git rather than interpret the value: which setting counts depends on its version.
+    commented(&[])
+}
+
+/// Has Git comment out one line, and returns what it put before the separating space.
+fn commented(options: &[&str]) -> Result<String> {
+    const LINE: &str = " x\n";
+    let mut child = Command::new("git")
+        .args(options)
+        .args(["stripspace", "--comment-lines"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("cannot run git")?;
+    // Git may reject its configuration before it reads; its exit status reports that.
+    let _ = child
+        .stdin
+        .take()
+        .context("git has no input")?
+        .write_all(LINE.trim_start().as_bytes());
+    let result = child.wait_with_output()?;
+    if !result.status.success() {
+        bail!(
+            "cannot read Git's comment marker: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+    }
+    let text = String::from_utf8(result.stdout).context("Git comment marker is not UTF-8")?;
+    Ok(text
+        .strip_suffix(LINE)
+        .context("cannot read Git's comment marker")?
+        .to_owned())
+}
+
+/// Matching settings in the order Git reads them, with their values as Git holds them.
+fn config_values(pattern: &str) -> Result<Vec<(String, String)>> {
+    // Let Git resolve scopes/includes/command overrides.
     let result = Command::new("git")
-        .args([
-            "config",
-            "--null",
-            "--get-regexp",
-            "^(diffnib\\.|core\\.(commentchar|commentstring)$)",
-        ])
+        .args(["config", "--null", "--get-regexp", pattern])
         .output()?;
     if result.status.code() == Some(1) {
-        return Ok(HashMap::new());
+        return Ok(Vec::new());
     }
     if !result.status.success() {
         bail!("cannot read DiffNib Git configuration");
     }
     let output = String::from_utf8(result.stdout).context("Git config is not UTF-8")?;
-    let mut values = HashMap::new();
-    for record in output.split_terminator('\0') {
-        // NUL separates records; only the first newline separates key from value.
-        let (key, value) = record.split_once('\n').unwrap_or((record, ""));
-        // Last occurrence wins, matching `git config --get` for scalar values.
-        values.insert(key.to_ascii_lowercase(), value.trim_end().to_owned());
-    }
-    Ok(values)
+    Ok(output
+        .split_terminator('\0')
+        .map(|record| {
+            // NUL separates records; only the first newline separates key from value.
+            let (key, value) = record.split_once('\n').unwrap_or((record, ""));
+            (key.to_ascii_lowercase(), value.to_owned())
+        })
+        .collect())
+}
+
+fn load_config() -> Result<HashMap<String, String>> {
+    // Reuse one snapshot. Last occurrence wins, matching `git config --get` for scalar values.
+    Ok(config_values("^(diffnib\\.|commit\\.cleanup$)")?
+        .into_iter()
+        .map(|(key, value)| (key, value.trim_end().to_owned()))
+        .collect())
 }
 
 pub fn path(name: &str) -> Result<PathBuf> {

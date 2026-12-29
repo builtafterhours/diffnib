@@ -232,11 +232,7 @@ impl Rules {
         if subject.chars().count() > self.max_subject_length {
             bail!("generated subject exceeds diffnib.maxSubjectLength (including ticket)");
         }
-        let comment = git::config("core.commentString")?
-            .or(git::config("core.commentChar")?)
-            .filter(|s| !s.is_empty() && s != "auto")
-            .unwrap_or_else(|| "#".into());
-        if subject.starts_with(&comment) {
+        if subject.starts_with(git::comment_marker()?) {
             bail!(
                 "ticket format makes the subject a Git comment; use a suffix or a different prefix"
             );
