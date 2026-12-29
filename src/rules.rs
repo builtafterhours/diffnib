@@ -249,7 +249,18 @@ impl Rules {
         self.reject_tickets(message)?;
         let mut lines = message.lines();
         let subject = lines.next().context("provider returned no subject")?;
-        let body: Vec<&str> = lines.collect();
+        let comment = git::comment_marker()?;
+        // Git drops a line that starts with its comment marker when the commit is saved; one space
+        // in front keeps it. Blank and other lines are unchanged.
+        let body: Vec<String> = lines
+            .map(|line| {
+                if line.starts_with(comment) {
+                    format!(" {line}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
         if self.body == "none" && body.iter().any(|line| !line.trim().is_empty()) {
             bail!("generated message violates diffnib.body=none");
         }
@@ -273,7 +284,7 @@ impl Rules {
         if subject.chars().count() > self.max_subject_length {
             bail!("generated subject exceeds diffnib.maxSubjectLength (including ticket)");
         }
-        if subject.starts_with(git::comment_marker()?) {
+        if subject.starts_with(comment) {
             bail!(
                 "ticket format makes the subject a Git comment; use a suffix or a different prefix"
             );
