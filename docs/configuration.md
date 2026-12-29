@@ -552,6 +552,8 @@ fix(client): retry transient failures [ABC-123]
 formatting; the scope and breaking-change marker are optional, and custom lowercase
 types are allowed. `style=plain` rejects that prefix syntax. `style=auto` lets the
 model infer style. The subject-length limit and `body=none` are checked locally.
+DiffNib also puts one empty line between the subject and a body that follows it directly,
+so Git reads only the first line as the subject.
 Structured style/body/length settings take priority over conflicting prose rules;
 prose rules take priority over historical examples. Ticket rules and the ban on
 inventing facts always apply. Additional prose rules are prompting guidance, not

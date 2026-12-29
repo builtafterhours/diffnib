@@ -252,7 +252,7 @@ impl Rules {
         let comment = git::comment_marker()?;
         // Git drops a line that starts with its comment marker when the commit is saved; one space
         // in front keeps it. Blank and other lines are unchanged.
-        let body: Vec<String> = lines
+        let mut body: Vec<String> = lines
             .map(|line| {
                 if line.starts_with(comment) {
                     format!(" {line}")
@@ -288,6 +288,15 @@ impl Rules {
             bail!(
                 "ticket format makes the subject a Git comment; use a suffix or a different prefix"
             );
+        }
+        // Git reads the first paragraph as the subject, so a body right after the subject needs one
+        // empty line in between. Git counts only spaces, tabs and carriage returns as blank: a form
+        // feed, a vertical tab or a no-break space is text, so it still gets the empty line.
+        if body
+            .first()
+            .is_some_and(|line| !line.chars().all(|c| matches!(c, ' ' | '\t' | '\r')))
+        {
+            body.insert(0, String::new());
         }
         let suffix = body.join("\n");
         Ok(if suffix.trim().is_empty() {
