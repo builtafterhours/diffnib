@@ -14,8 +14,8 @@ fn is_scissors(line: &[u8], comment: &str) -> bool {
 }
 
 /// Whether the buffer holds only what Git itself writes for an empty message. When in doubt it
-/// does not, so the user's text is left alone. Only the diff in Git's verbose footer may hold
-/// bytes that are not UTF-8; anywhere else they may be the user's, even on a marker line.
+/// does not, so the user's text is left alone. Every line above Git's footer must be UTF-8 and
+/// blank or a comment. The footer is not inspected: its diff may hold a file in another encoding.
 fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool {
     let starts_blank = buffer.starts_with(b"\n");
     // Other cleanup modes keep marker lines in the commit, so one at the top may be the user's
@@ -31,23 +31,10 @@ fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool
     let footer = lines.windows(2).position(|pair| {
         starts_blank && is_scissors(pair[0], comment) && pair[1].starts_with(comment.as_bytes())
     });
-    let head = footer.unwrap_or(lines.len());
-    // Git's diff follows the footer's comment lines. Without a diff, all of the buffer must be UTF-8.
-    let guidance = lines[head..]
-        .iter()
-        .take_while(|line| line.starts_with(comment.as_bytes()));
-    let diff = head + guidance.count();
-    let has_diff = lines
-        .get(diff)
-        .is_some_and(|line| line.starts_with(b"diff --") || line.starts_with(b"Submodule "));
-    let decodable = if has_diff { diff } else { lines.len() };
-    lines[..decodable]
-        .iter()
-        .enumerate()
-        .all(|(at, line)| match std::str::from_utf8(line) {
-            Ok(text) => at >= head || text.trim().is_empty() || text.starts_with(comment),
-            Err(_) => false,
-        })
+    lines[..footer.unwrap_or(lines.len())].iter().all(|line| {
+        std::str::from_utf8(line)
+            .is_ok_and(|text| text.trim().is_empty() || text.starts_with(comment))
+    })
 }
 
 fn managed(path: &Path) -> bool {

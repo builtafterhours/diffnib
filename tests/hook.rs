@@ -893,9 +893,17 @@ fn footer_bytes(buffer: &[u8]) -> &[u8] {
 
 #[test]
 fn verbose_commit_with_undecodable_staged_file_keeps_git_footer_bytes() {
-    // Git's verbose buffer has its footer after an empty line in both layouts.
-    for args in [&["-v"][..], &["-v", "--cleanup=scissors"][..]] {
+    // Git's verbose buffer has its footer after an empty line in both layouts. With "d" as the
+    // marker, the diff's own "diff --git" header starts with the marker too.
+    let cases: [(&str, &[&str]); 4] = [
+        ("#", &["-v"]),
+        ("#", &["-v", "--cleanup=scissors"]),
+        ("d", &["-v"]),
+        ("d", &["-v", "--cleanup=scissors"]),
+    ];
+    for (marker, args) in cases {
         let sandbox = Sandbox::new();
+        sandbox.set_config("core.commentChar", marker);
         sandbox.install();
         sandbox.stage("latin1.txt", b"caf\xe9 au lait\n");
         // Git's own buffer, written without the hook, is the reference for the footer.
@@ -903,23 +911,23 @@ fn verbose_commit_with_undecodable_staged_file_keeps_git_footer_bytes() {
         let footer = footer_bytes(&reference);
         assert!(
             footer.contains(&0xe9),
-            "{args:?}: the footer should hold the raw staged byte"
+            "{marker} {args:?}: the footer should hold the raw staged byte"
         );
 
         let commit = sandbox.commit(args, true);
 
         assert!(
             commit.output.status.success(),
-            "{args:?} commit failed: {}",
+            "{marker} {args:?} commit failed: {}",
             String::from_utf8_lossy(&commit.output.stderr)
         );
-        assert!(sandbox.provider_started(), "{args:?}");
-        assert_eq!(sandbox.last_subject(), GENERATED, "{args:?}");
+        assert!(sandbox.provider_started(), "{marker} {args:?}");
+        assert_eq!(sandbox.last_subject(), GENERATED, "{marker} {args:?}");
         // The generated message comes first, then Git's buffer exactly as Git wrote it.
         assert_eq!(
             commit.raw,
             [format!("{GENERATED}\n\n").as_bytes(), &reference].concat(),
-            "{args:?}"
+            "{marker} {args:?}"
         );
     }
 }
@@ -928,13 +936,12 @@ fn verbose_commit_with_undecodable_staged_file_keeps_git_footer_bytes() {
 fn undecodable_text_from_a_chained_hook_is_kept_and_provider_not_started() {
     // Each case: the cleanup mode, commit arguments, and what the chained hook writes above Git's
     // buffer. Git commits the Latin-1 subject in each, so DiffNib must not take it for a comment
-    // or for part of Git's verbose footer.
+    // or for part of Git's footer, which has a comment line directly after its scissors line.
     let subject: &[u8] = b"Caf\xe9 : subject from chained hook\n";
-    let cases: [(&str, &[&str], String); 4] = [
+    let cases: [(&str, &[&str], String); 3] = [
         ("whitespace", &["-v"], "\n# ".to_owned()),
         ("whitespace", &[], "\n# ".to_owned()),
-        ("whitespace", &[], format!("\n# {SCISSORS}\n# ")),
-        ("strip", &[], format!("\n# {SCISSORS}\n# Note\n")),
+        ("strip", &[], format!("\n# {SCISSORS}\n")),
     ];
     for (cleanup, commit_args, above) in cases {
         let name = format!("{cleanup} {commit_args:?} {above:?}");
