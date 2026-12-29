@@ -290,9 +290,9 @@ async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Res
         )
     })?;
     let mut stdin = child.stdin.take().context("cannot open provider stdin")?;
-    let output = timeout(settings.timeout, async {
+    let (written, output) = timeout(settings.timeout, async {
         // Drain output concurrently with writing stdin to avoid pipe deadlocks.
-        let (written, output) = tokio::join!(
+        tokio::join!(
             async {
                 stdin.write_all(prompt.as_bytes()).await?;
                 stdin.shutdown().await?;
@@ -300,17 +300,23 @@ async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Res
                 Ok::<(), std::io::Error>(())
             },
             child.wait_with_output()
-        );
-        written?;
-        output
+        )
     })
     .await
-    .context("provider CLI timed out")??;
+    .context("provider CLI timed out")?;
+    let output = output?;
     if !output.status.success() {
         bail!(
             "{} exited with {}; run the CLI directly to diagnose authentication or model access",
             settings.provider.name(),
             output.status
+        );
+    }
+    // The CLI exited successfully without reading the whole prompt, so its reply is not used.
+    if written.is_err() {
+        bail!(
+            "{} did not read the whole prompt, so its output was not used",
+            settings.provider.name()
         );
     }
     String::from_utf8(output.stdout).context("CLI output is not UTF-8")
