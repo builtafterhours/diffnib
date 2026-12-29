@@ -170,7 +170,7 @@ impl Sandbox {
         );
     }
 
-    fn stage(&self, name: &str, contents: &str) {
+    fn stage(&self, name: &str, contents: impl AsRef<[u8]>) {
         fs::write(self.repo.join(name), contents).expect("write staged file");
         self.git(&["add", name]);
     }
@@ -216,6 +216,15 @@ impl Sandbox {
     /// The prompt the stand-in provider was last sent.
     fn provider_prompt(&self) -> String {
         fs::read_to_string(&self.provider_prompt).expect("the provider was sent a prompt")
+    }
+
+    /// The JSON context at the end of the prompt, decoded. Its `staged_diff` is the text sent.
+    fn prompt_context(&self) -> serde_json::Value {
+        let prompt = self.provider_prompt();
+        let start = prompt
+            .rfind("\n{")
+            .expect("the prompt ends with a JSON object");
+        serde_json::from_str(&prompt[start + 1..]).expect("the prompt's JSON context")
     }
 
     /// Runs `diffnib generate` on the staged change, with the stand-in provider's reply.
@@ -781,4 +790,62 @@ fn recent_messages_hide_tickets_but_not_standard_names() {
     assert!(!prompt.contains("UTF-8: Add decoder"), "{prompt}");
     assert!(prompt.contains("Fix [ticket] for [ticket]"), "{prompt}");
     assert!(prompt.contains("Fix SHA-256 parsing"), "{prompt}");
+}
+
+#[test]
+fn undecodable_bytes_are_replaced_in_the_prompt_and_nothing_is_written() {
+    let sandbox = Sandbox::new();
+    // A Latin-1 file, which Git treats as text, beside a UTF-8 file with accented letters.
+    let latin1: &[u8] = b"caf\xe9 au lait\n";
+    sandbox.stage("latin1.txt", latin1);
+    sandbox.stage("utf8.txt", "caf\u{e9} cr\u{e8}me\n");
+    let index = sandbox.git(&["ls-files", "--stage"]);
+    sandbox.provider_replies("Add cafe notes");
+    assert_eq!(printed_message(&sandbox.generate()), "Add cafe notes\n");
+
+    let context = sandbox.prompt_context();
+    let diff = context["staged_diff"]
+        .as_str()
+        .expect("the staged diff text");
+    assert!(
+        diff.contains("+caf\u{e9} cr\u{e8}me\n"),
+        "UTF-8 patch lines should stay intact:\n{diff}"
+    );
+    assert!(
+        diff.contains("+caf\u{FFFD} au lait\n"),
+        "the undecodable byte should become U+FFFD:\n{diff}"
+    );
+    assert_eq!(context["staged_diff_truncated"], false);
+
+    // Nothing DiffNib reads is written: the index (with the staged blob) and the file stay as they were.
+    assert_eq!(sandbox.git(&["ls-files", "--stage"]), index);
+    assert_eq!(fs::read(sandbox.repo.join("latin1.txt")).unwrap(), latin1);
+}
+
+#[test]
+fn undecodable_diff_over_the_budget_is_abbreviated_within_the_limit() {
+    let sandbox = Sandbox::new();
+    const LIMIT: usize = 2000;
+    sandbox.set_config("diffnib.maxDiffBytes", &LIMIT.to_string());
+    // Each "x" and undecodable byte is 2 bytes in the patch, but U+FFFD takes 3 bytes in place of
+    // the byte. The raw diff fits the budget; the text sent after replacement does not.
+    let mut latin1 = b"x\xe9".repeat(10);
+    latin1.push(b'\n');
+    let latin1 = latin1.repeat(60);
+    sandbox.stage("latin1.txt", &latin1);
+    sandbox.stage("utf8.txt", "caf\u{e9}\n");
+    sandbox.provider_replies("Add notes");
+    assert_eq!(printed_message(&sandbox.generate()), "Add notes\n");
+
+    let context = sandbox.prompt_context();
+    let diff = context["staged_diff"]
+        .as_str()
+        .expect("the staged diff text");
+    assert_eq!(context["staged_diff_truncated"], true);
+    assert!(
+        diff.len() <= LIMIT,
+        "the decoded diff is {} bytes, over the {LIMIT}-byte budget:\n{diff}",
+        diff.len()
+    );
+    assert!(diff.contains("Changed files"), "{diff}");
 }

@@ -398,6 +398,10 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
 - Initial commits, deletions, and binary-file summaries work through Git's own
   cached diff. External diff helpers and text conversion drivers are disabled.
   Oversized diffs are automatically abbreviated rather than blocking generation.
+  Staged text that is not valid UTF-8, such as a Latin-1 file, is still sent: each
+  undecodable byte in the patch and file summary is replaced with U+FFFD. The
+  `maxDiffBytes` budget counts the text after that replacement, and the repository
+  is not changed.
 - Generation failures leave the original message unchanged and allow the normal
   editor workflow. `generate` exits nonzero on failure. The hook has a 120-second
   provider timeout by default; Cursor cleanup may take up to 20 seconds more.
