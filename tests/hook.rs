@@ -6,7 +6,6 @@
 use std::{
     ffi::OsStr,
     fs,
-    io::{BufRead, BufReader},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -1351,59 +1350,48 @@ fn install_without_api_model_need_does_not_warn() {
     }
 }
 
-#[test]
-fn stderr_closed_before_the_warning_does_not_fail_install() {
-    let sandbox = Sandbox::new();
-    let mut child = sandbox
+/// Runs diffnib with a stderr that rejects every write: the pipe's reader is gone before diffnib
+/// starts, so the result does not depend on timing. A closed descriptor would not do, because Rust
+/// reopens closed standard descriptors on /dev/null.
+fn run_with_broken_stderr(sandbox: &Sandbox, args: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().expect("create pipe");
+    drop(reader);
+    sandbox
         .command(DIFFNIB)
-        .args(["install", "--provider", "anthropic"])
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn diffnib install");
-    let mut stderr = BufReader::new(child.stderr.take().expect("piped stderr"));
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = stderr.read_line(&mut line).expect("read install output");
-        assert!(read > 0, "install ended before reporting the hook");
-        if line.starts_with("diffnib: installed ") {
-            break;
-        }
-    }
-    // The warning comes after this line, with no model set; the reader is gone before it is written.
-    drop(stderr);
-    let status = child.wait().expect("wait for diffnib install");
+        .args(args)
+        .stderr(Stdio::from(writer))
+        .output()
+        .expect("run diffnib")
+}
+
+#[test]
+fn broken_stderr_does_not_fail_install() {
+    let sandbox = Sandbox::new();
+    // An API provider with no model, so install writes both its installed line and the warning.
+    let output = run_with_broken_stderr(&sandbox, &["install", "--provider", "anthropic"]);
     assert!(
-        status.success(),
-        "install should exit 0 when stderr closes after the hook is reported, got {status}"
+        output.status.success(),
+        "install should exit 0 when its messages cannot be written, got {}",
+        output.status
     );
     assert!(
         sandbox.hook_path().exists(),
-        "the hook should be installed before the warning is written"
+        "the hook should be installed even though its messages cannot be written"
     );
 }
 
 #[test]
-fn stderr_closed_before_the_uninstall_message_does_not_fail_uninstall() {
+fn broken_stderr_does_not_fail_uninstall() {
     let sandbox = Sandbox::new();
     sandbox.install();
-    // The pipe's reader is gone before diffnib starts, so its message after the removal cannot be
-    // written. A closed descriptor would not do: Rust reopens standard descriptors on /dev/null.
-    let (reader, writer) = std::io::pipe().expect("create pipe");
-    drop(reader);
-    let output = sandbox
-        .command(DIFFNIB)
-        .arg("uninstall")
-        .stderr(Stdio::from(writer))
-        .output()
-        .expect("run diffnib uninstall");
+    let output = run_with_broken_stderr(&sandbox, &["uninstall"]);
     assert!(
         output.status.success(),
-        "uninstall should exit 0 when stderr is closed, got {}",
+        "uninstall should exit 0 when its message cannot be written, got {}",
         output.status
     );
     assert!(
         !sandbox.hook_path().exists(),
-        "the hook should be removed before the message is written"
+        "the hook should be removed even though the message cannot be written"
     );
 }
