@@ -385,6 +385,11 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
 ```
 
 - Only empty/comment-only buffers with no Git message source are populated.
+  A commit signed off with `commit -s` is filled in as well: its buffer is two blank
+  lines, then Git's `Signed-off-by:` line for the committer, then nothing or a blank
+  line and Git's comments or footer. The sign-off stays as Git wrote it, below the
+  generated message. A commit with other trailers from `--trailer`, or with a sign-off
+  for anyone other than the committer, is not filled in, and no provider is called.
   Comments are recognised with the marker the installed Git uses, from
   `core.commentChar` or `core.commentString` (Git 2.45 and later). For `commit -v`,
   only the text above Git's footer is checked, and the footer is kept as written:
@@ -395,8 +400,9 @@ diffnib uninstall         # Remove only DiffNib's hook, retaining configuration.
   Limits: only the `commit.cleanup` setting counts, because Git does not tell the
   hook about `--cleanup` on the command line. Text another hook places after a
   leading blank line, in the form of Git's comments or footer, cannot be told from
-  Git's. In a verbose commit, a comment line another hook puts above Git's text
-  stops generation.
+  Git's. A sign-off another hook writes in Git's place, with exactly the committer's
+  own name and email, is taken for Git's. In a verbose commit, a comment line another
+  hook puts above Git's text stops generation.
   Explicit `-m`/`-F` messages, templates, merge/squash messages,
   reused messages, amend and rebase messages are preserved, with no provider call.
 - Initial commits, deletions, and binary-file summaries work through Git's own

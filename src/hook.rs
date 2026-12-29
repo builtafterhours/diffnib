@@ -38,6 +38,33 @@ fn is_empty_message(buffer: &[u8], comment: &str, cleanup: Option<&str>) -> bool
     })
 }
 
+/// The start of the sign-off `commit -s` gives an empty message: two blank lines, then the trailer.
+const SIGN_OFF_START: &[u8] = b"\n\nSigned-off-by: ";
+
+/// Whether the buffer is Git's empty message with only the committer's own sign-off, as
+/// `commit -s` writes it: the sign-off line is `identity` byte for byte, and what follows it is
+/// nothing or starts with a blank line and passes `is_empty_message`. Git is asked for the
+/// identity only when the buffer starts as such a sign-off does, so other commits never reach it.
+/// Another sign-off, a trailer under it or any other text makes the buffer the user's.
+fn is_signed_off_empty_message(
+    buffer: &[u8],
+    comment: &str,
+    cleanup: Option<&str>,
+    identity: impl FnOnce() -> Result<String>,
+) -> bool {
+    let Some(rest) = buffer.strip_prefix(SIGN_OFF_START) else {
+        return false;
+    };
+    // An identity Git cannot give leaves the buffer alone, like any other doubt.
+    let Ok(identity) = identity() else {
+        return false;
+    };
+    let Some(after) = rest.strip_prefix(format!("{identity}\n").as_bytes()) else {
+        return false;
+    };
+    (after.is_empty() || after.starts_with(b"\n")) && is_empty_message(after, comment, cleanup)
+}
+
 fn managed(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|s| s.lines().nth(1) == Some(MARKER))
 }
@@ -147,13 +174,14 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
     }
     let original = fs::read(path).context("cannot read commit message file")?;
     let comment = git::comment_marker()?;
-    // Preserve templates and existing messages; only an empty editor buffer is populated. The
-    // whole buffer is not decoded: a verbose footer may hold a staged file in another encoding.
-    if !is_empty_message(
-        &original,
-        comment,
-        git::config("commit.cleanup")?.as_deref(),
-    ) {
+    // Preserve templates and existing messages; only an empty editor buffer is populated, or one
+    // holding only the committer's sign-off from `commit -s`. The whole buffer is not decoded: a
+    // verbose footer may hold a staged file in another encoding.
+    let cleanup = git::config("commit.cleanup")?;
+    let cleanup = cleanup.as_deref();
+    if !is_empty_message(&original, comment, cleanup)
+        && !is_signed_off_empty_message(&original, comment, cleanup, git::committer_identity)
+    {
         return Ok(());
     }
     let settings = Settings::load(None, None)?;

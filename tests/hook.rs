@@ -19,6 +19,8 @@ const PROVIDER_JSON: &str =
     r#"{"is_error":false,"subtype":"success","result":"Generated subject"}"#;
 /// Git's verbose-commit separator; everything from this line down is Git's diff.
 const SCISSORS: &str = "------------------------ >8 ------------------------";
+/// The committer identity the sandbox configures; `commit -s` writes it in its sign-off.
+const COMMITTER: &str = "DiffNib Test <test@example.invalid>";
 
 /// One throwaway world: home, Git config, stand-ins on PATH and a repository.
 struct Sandbox {
@@ -242,6 +244,43 @@ impl Sandbox {
         commit.buffer
     }
 
+    /// Git's own buffer for `git commit args`, with the hook skipped. The editor copies the buffer
+    /// and then fails, so Git aborts and the staged change stays for the next commit. A `commit -s`
+    /// buffer cannot be read from a normal commit: Git ignores the sign-off when it checks for an
+    /// empty message, so it would abort without an editor run that keeps the buffer.
+    fn git_buffer(&self, args: &[&str]) -> Commit {
+        let _ = fs::remove_file(&self.capture);
+        let editor = self.bin.join("abort-editor");
+        write_script(
+            &editor,
+            &format!("cp \"$1\" '{}'\nexit 1\n", self.capture.display()),
+        );
+        let output = self
+            .command("git")
+            .arg("commit")
+            .args(args)
+            .env("GIT_EDITOR", &editor)
+            .env("DIFFNIB_SKIP", "1")
+            .output()
+            .expect("run git commit");
+        assert!(
+            !output.status.success(),
+            "git commit {args:?} should abort so nothing is committed"
+        );
+        let raw = fs::read(&self.capture).unwrap_or_else(|_| {
+            panic!(
+                "the editor was not opened: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        let buffer = String::from_utf8_lossy(&raw).into_owned();
+        Commit {
+            output,
+            buffer,
+            raw,
+        }
+    }
+
     /// Adds a commit to the current branch whose message is `message` exactly as given. It is written
     /// straight to the object database, so Git does not re-encode it, and no `encoding` header is set.
     fn commit_raw_message(&self, message: &[u8]) {
@@ -374,6 +413,23 @@ fn assert_message_above_help(buffer: &str, marker: &str) {
     );
 }
 
+/// Git's sign-off line for `identity`, with its line ending.
+fn sign_off_line(identity: &str) -> String {
+    format!("Signed-off-by: {identity}\n")
+}
+
+/// Asserts that the generated message opens the buffer and Git's sign-off for `identity` follows it.
+fn assert_message_above_sign_off(buffer: &str, identity: &str) {
+    assert!(
+        buffer.starts_with(&format!("{GENERATED}\n")),
+        "buffer should open with the generated message:\n{buffer}"
+    );
+    assert!(
+        buffer.contains(&format!("\n{}", sign_off_line(identity))),
+        "Git's sign-off should follow the message:\n{buffer}"
+    );
+}
+
 /// The buffer from Git's scissors line to its end, including the comment marker on that line.
 fn from_scissors(buffer: &str) -> &str {
     let at = buffer.find(SCISSORS).expect("buffer has a scissors line");
@@ -476,6 +532,134 @@ fn commit_verbose_config_gives_hook_the_same_verbose_buffer() {
     assert_message_above_help(&buffer, "#");
     assert_eq!(from_scissors(&buffer), from_scissors(&reference));
     assert_eq!(sandbox.last_subject(), GENERATED);
+}
+
+#[test]
+fn signed_off_commit_fills_message_above_git_sign_off() {
+    // Each case: the committer's name, the commit arguments and the commit.status setting. The
+    // sign-off names the committer, not --author, and a name may hold accents and double spaces.
+    let cases: [(&str, &[&str], Option<&str>); 3] = [
+        ("DiffNib Test", &["-s"], None),
+        ("Zoë  Tést", &["-s"], Some("false")),
+        (
+            "DiffNib Test",
+            &["-s", "--author=Other <other@example.invalid>"],
+            None,
+        ),
+    ];
+    for (name, args, status) in cases {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("user.name", name);
+        if let Some(value) = status {
+            sandbox.set_config("commit.status", value);
+        }
+        sandbox.install();
+        sandbox.stage("a.txt", "change\n");
+        let identity = format!("{name} <test@example.invalid>");
+
+        let buffer = sandbox.assert_committed(args);
+
+        assert_message_above_sign_off(&buffer, &identity);
+        if status.is_some() {
+            // With commit.status off, nothing follows the sign-off.
+            assert!(
+                buffer.ends_with(&sign_off_line(&identity)),
+                "{name}:\n{buffer}"
+            );
+        }
+        assert!(sandbox.provider_started(), "{name}: provider must run");
+        assert_eq!(sandbox.last_subject(), GENERATED, "{name}");
+        // Git's trailer parser reads the sign-off; valueonly ends each value with a blank line.
+        let trailer = sandbox.git(&[
+            "log",
+            "-1",
+            "--format=%(trailers:key=Signed-off-by,valueonly)",
+        ]);
+        assert_eq!(
+            trailer.trim_end(),
+            identity,
+            "{name}: Git must read the committer's sign-off as a trailer"
+        );
+    }
+}
+
+#[test]
+fn signed_off_verbose_commit_fills_message_and_keeps_git_footer() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    sandbox.stage("a.txt", "change\n");
+    let reference = sandbox.git_buffer(&["-s", "-v"]).buffer;
+
+    let buffer = sandbox.assert_committed(&["-s", "-v"]);
+
+    assert_message_above_sign_off(&buffer, COMMITTER);
+    assert!(from_scissors(&buffer).contains("+change"));
+    assert_eq!(from_scissors(&buffer), from_scissors(&reference));
+    assert_eq!(sandbox.last_subject(), GENERATED);
+}
+
+#[test]
+fn signed_off_buffer_with_other_text_is_kept_and_provider_not_started() {
+    type Change = fn(&str) -> String;
+    // Each case: the commit arguments that give Git's real buffer, and how that buffer is changed.
+    // Each changed buffer must differ from the plain `commit -s` buffer, so no replace is a no-op.
+    let cases: [(&str, &[&str], Change); 4] = [
+        ("subject above the sign-off", &["-s"], |git| {
+            format!("Fix the parser\n{git}")
+        }),
+        (
+            "second trailer directly below the sign-off",
+            &[
+                "-s",
+                "--trailer",
+                "Reviewed-by: Reviewer <reviewer@example.invalid>",
+            ],
+            |git| git.to_owned(),
+        ),
+        ("sign-off by someone else in its place", &["-s"], |git| {
+            git.replacen(
+                &sign_off_line(COMMITTER),
+                &sign_off_line("Other <other@example.invalid>"),
+                1,
+            )
+        }),
+        (
+            "text after the blank line below the sign-off",
+            &["-s"],
+            |git| {
+                let sign_off = sign_off_line(COMMITTER);
+                git.replacen(
+                    &format!("{sign_off}\n"),
+                    &format!("{sign_off}\nBody text\n"),
+                    1,
+                )
+            },
+        ),
+    ];
+    for (name, args, change) in cases {
+        let sandbox = Sandbox::new();
+        sandbox.install();
+        sandbox.stage("a.txt", "change\n");
+        let plain = sandbox.git_buffer(&["-s"]).buffer;
+        let git_text = sandbox.git_buffer(args).buffer;
+        let prepared = change(&git_text);
+        assert_ne!(prepared, plain, "{name}: the case must change Git's buffer");
+        let file = sandbox.path("prepared-message");
+        fs::write(&file, &prepared).expect("write prepared message");
+
+        let output = sandbox.run_hook(&file);
+
+        assert!(output.status.success(), "{name}: hook failed");
+        assert_eq!(
+            fs::read_to_string(&file).expect("read message"),
+            prepared,
+            "{name}: the user's text must not be changed"
+        );
+        assert!(
+            !sandbox.provider_started(),
+            "{name}: provider must not run for a message the user wrote"
+        );
+    }
 }
 
 #[test]

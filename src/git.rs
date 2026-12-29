@@ -147,6 +147,14 @@ pub fn path(name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// The committer as `commit -s` writes it in a sign-off: `Name <email>`. `git var` adds the date and
+/// zone after the email, which the sign-off does not have, so they are dropped.
+pub fn committer_identity() -> Result<String> {
+    let ident = output(&["var", "GIT_COMMITTER_IDENT"])?;
+    let end = ident.rfind('>').context("Git gave no committer identity")?;
+    Ok(ident[..=end].to_owned())
+}
+
 pub struct StagedDiff {
     pub text: String,
     pub truncated: bool,
