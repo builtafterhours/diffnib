@@ -103,3 +103,16 @@ pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
         .context("cannot replace commit message file")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::quote;
+
+    #[test]
+    fn quotes_hook_executable_with_spaces_and_apostrophes() {
+        assert_eq!(
+            quote("/Dev Tools/it's/diffnib"),
+            r"'/Dev Tools/it'\''s/diffnib'"
+        );
+    }
+}
