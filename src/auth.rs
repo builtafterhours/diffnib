@@ -14,6 +14,7 @@ const MAX_KEY_BYTES: usize = 16384;
 pub enum ApiProvider {
     Anthropic,
     Openai,
+    GrokBuildApi,
     Cursor,
 }
 
@@ -22,13 +23,13 @@ impl From<ApiProvider> for Provider {
         match provider {
             ApiProvider::Anthropic => Self::Anthropic,
             ApiProvider::Openai => Self::Openai,
+            ApiProvider::GrokBuildApi => Self::GrokBuildApi,
             ApiProvider::Cursor => Self::Cursor,
         }
     }
 }
 
 impl ApiProvider {
-    /// Also the keyring account name, so it must stay stable.
     fn name(self) -> &'static str {
         Provider::from(self).name()
     }
@@ -37,7 +38,18 @@ impl ApiProvider {
         match self {
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::Openai => "OPENAI_API_KEY",
-            Self::Cursor => "CURSOR_API_KEY",
+            Self::GrokBuildApi | Self::Cursor => {
+                let (primary, fallback) = if matches!(self, Self::Cursor) {
+                    ("CURSOR_API_KEY", "GROK_BUILD_API_KEY")
+                } else {
+                    ("GROK_BUILD_API_KEY", "CURSOR_API_KEY")
+                };
+                if env::var_os(primary).is_none() && env::var_os(fallback).is_some() {
+                    fallback
+                } else {
+                    primary
+                }
+            }
         }
     }
 }
@@ -107,7 +119,12 @@ fn entry(provider: ApiProvider) -> Result<Entry> {
             provider.variable()
         );
     }
-    Entry::new(SERVICE, provider.name())
+    // Both spellings share the original Cursor keyring entry.
+    let account = match provider {
+        ApiProvider::GrokBuildApi => "cursor",
+        _ => provider.name(),
+    };
+    Entry::new(SERVICE, account)
         .map_err(|_| anyhow::anyhow!("cannot initialize OS credential storage"))
 }
 

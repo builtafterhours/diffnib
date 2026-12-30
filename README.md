@@ -22,7 +22,7 @@ run `git commit`, and review the generated message in your usual editor.
 - Writes from the staged diff, not unrelated unstaged changes.
 - Uses recent commits as style examples, with explicit repo rules taking priority.
 - Detects branch tickets and inserts the verified ID without asking the model to invent one.
-- Supports Claude Code, Anthropic API, Codex CLI, OpenAI API, and Cursor API.
+- Supports Claude Code, Anthropic API, Codex CLI, OpenAI API, and [Grok Build CLI and Cloud Agents API](docs/configuration.md#grok-build) (formerly Cursor).
 - Stores API keys in your OS credential store; no shell export needed.
 
 ## Quickstart

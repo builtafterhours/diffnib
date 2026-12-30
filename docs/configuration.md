@@ -150,13 +150,15 @@ to opt out just one repository when it uses the shared path.
 | `anthropic` | Saved OS credential or `ANTHROPIC_API_KEY` | Required |
 | `codex` | Existing `codex` CLI login | CLI default, or `--model` |
 | `openai` | Saved OS credential or `OPENAI_API_KEY` | Required |
-| `cursor` | Saved OS credential or `CURSOR_API_KEY` | Cursor account default, or `--model` |
+| `grok-build` | Existing `grok` CLI login | CLI default, or `--model` |
+| `grok-build-api` | Saved OS credential or `GROK_BUILD_API_KEY` | Cloud Agents default, or `--model` |
+| `cursor` (legacy) | Same saved key or `CURSOR_API_KEY` | Same Cloud Agents API |
 
 Use a current Claude Code CLI supporting `--safe-mode` and a current Codex CLI
 supporting `--ignore-user-config` and `--ignore-rules`. Authenticate each CLI
 before using the hook. The CLI providers use their own login mechanism; DiffNib
 does not extract or reuse their OAuth tokens for API requests. On Windows, DiffNib
-starts `claude` and `codex` from an `.exe` or `.cmd` file found on PATH, so a CLI
+starts `claude`, `codex` and `grok` from an `.exe` or `.cmd` file found on PATH, so a CLI
 installed through npm, which is a `.cmd` file, works.
 
 ### Save An API Key Once
@@ -274,6 +276,33 @@ DiffNib's Git configuration or `generate --model`, not through that file.
 Without a saved model, the installed CLI chooses its default with user config
 ignored. Stored CLI authentication is still used.
 
+### Grok Build
+
+Choose one of these setups for standard Composer 2.5. Quote the brackets so
+your shell passes them literally. A bare `composer-2.5` can default to Fast.
+
+```sh
+# Local CLI: check the models available to your account.
+grok login
+grok models
+diffnib install --provider grok-build --model 'composer-2.5[fast=false]'
+
+# Alternatively, use the Cloud Agents API.
+diffnib auth login --provider grok-build-api
+diffnib install --provider grok-build-api --model 'composer-2.5[fast=false]'
+```
+
+The CLI runs `grok -p` in a temporary directory and receives the prompt on
+stdin. DiffNib passes the model string unchanged; check that your CLI version
+supports the requested variant. The API sends `fast=false` as a model parameter.
+Neither option retries with a different model. Use `generate` instead of
+`install` to preview a message for staged changes.
+
+Existing `cursor` configurations still work. Both API names share the saved
+`cursor` credential. Each checks its own environment variable first, then the
+other name's variable, then the saved key. Logging out of either removes the
+shared saved key.
+
 ### API Providers And Cursor
 
 The CLI integrations above are separate from the API integrations below. API
@@ -335,7 +364,7 @@ your user defaults.
 
 | Key | Default | Accepted value |
 | --- | --- | --- |
-| `diffnib.provider` | `claude-code` | `claude-code`, `anthropic`, `codex`, `openai`, `cursor` |
+| `diffnib.provider` | `claude-code` | `claude-code`, `anthropic`, `codex`, `openai`, `grok-build`, `grok-build-api`, `cursor` |
 | `diffnib.model` | Unset | One model alias/ID appropriate for the selected provider |
 | `diffnib.timeoutSeconds` | `120` | Integer from `1` to `3600` |
 | `diffnib.maxDiffBytes` | `100000` | Positive integer; byte budget for staged diff context; larger diffs are abbreviated |
@@ -643,4 +672,5 @@ Provider contracts:
 [Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create),
 [Codex CLI](https://developers.openai.com/codex/cli/reference),
 [OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create),
-[Cursor Cloud Agents](https://cursor.com/docs/cloud-agent/api/endpoints).
+[Grok Build CLI](https://docs.grok.com/build/cli/headless-scripting),
+[Grok Build Cloud Agents](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints).

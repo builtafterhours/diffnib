@@ -25,7 +25,9 @@ pub async fn generate(settings: &Settings, prompt: &str) -> Result<String> {
         Provider::Codex => codex(settings, prompt).await,
         Provider::Anthropic => anthropic(settings, prompt).await,
         Provider::Openai => openai(settings, prompt).await,
-        Provider::Cursor => cursor(settings, prompt).await,
+        Provider::GrokBuild => grok_build(settings, prompt).await,
+        Provider::GrokBuildApi => cursor(settings, prompt, ApiProvider::GrokBuildApi).await,
+        Provider::Cursor => cursor(settings, prompt, ApiProvider::Cursor).await,
     }
 }
 
@@ -139,9 +141,32 @@ async fn codex(settings: &Settings, prompt: &str) -> Result<String> {
     message.context("Codex response contains no final message")
 }
 
-async fn cursor(settings: &Settings, prompt: &str) -> Result<String> {
+async fn grok_build(settings: &Settings, prompt: &str) -> Result<String> {
+    let mut command = Command::new(cli_program(settings, "grok")?);
+    command.args([
+        "--output-format",
+        "plain",
+        "--tools",
+        "",
+        "--permission-mode",
+        "dontAsk",
+        "--no-memory",
+        "--no-subagents",
+        "--disable-web-search",
+        "--max-turns",
+        "1",
+    ]);
+    if let Some(model) = &settings.model {
+        command.args(["--model", model]);
+    }
+    // Without a positional prompt, single-turn mode reads stdin.
+    command.arg("-p");
+    run_cli(settings, command, prompt).await
+}
+
+async fn cursor(settings: &Settings, prompt: &str, provider: ApiProvider) -> Result<String> {
     let client = client(settings.timeout)?;
-    let key = auth::key(ApiProvider::Cursor)?;
+    let key = auth::key(provider)?;
     let start = Instant::now();
     let mut body = json!({
         "name": "DiffNib commit message",
@@ -149,7 +174,13 @@ async fn cursor(settings: &Settings, prompt: &str) -> Result<String> {
         "autoCreatePR": false
     });
     if let Some(model) = &settings.model {
-        body["model"] = json!({"id": model});
+        // Bare Composer IDs can default to Fast. Preserve explicit variant choices.
+        body["model"] = match model.strip_suffix("[fast=false]") {
+            Some(id) if !id.is_empty() => {
+                json!({"id": id, "params": [{"id": "fast", "value": "false"}]})
+            }
+            _ => json!({"id": model}),
+        };
     }
     // Omit repos/env: the cloud agent gets only the diff, never repository access.
     let created = json_response(

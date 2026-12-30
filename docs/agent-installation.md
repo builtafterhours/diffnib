@@ -136,9 +136,13 @@ account the user wants to use. Do not install all integrations.
 | `codex` | Installed `codex` CLI; `codex login` | Exact ID supported by that CLI/account; optional |
 | `anthropic` | Messages API access; `diffnib auth login --provider anthropic` | Full Messages API model ID; required, not a Claude Code alias |
 | `openai` | Responses API access; `diffnib auth login --provider openai` | Responses API model ID; required |
-| `cursor` | Cursor Cloud Agents API access; `diffnib auth login --provider cursor` | Cloud Agents model ID, or account default; optional |
+| `grok-build` | Installed `grok` CLI; `grok login` | Check `grok models`; optional |
+| `grok-build-api` or legacy `cursor` | Cloud Agents API access; `diffnib auth login --provider grok-build-api` | Cloud Agents model ID, or account default; optional |
 
-For CLI providers, check `command -v claude` or `command -v codex`, version, and
+For standard Composer 2.5, see [Grok Build](configuration.md#grok-build).
+Use `--model 'composer-2.5[fast=false]'`, not the bare model ID.
+
+For CLI providers, check `command -v claude`, `command -v codex` or `command -v grok`, version, and
 help. Claude Code must support `--safe-mode`; Codex must support
 `--ignore-user-config` and `--ignore-rules`. If missing or incompatible, consult
 that CLI's official installation documentation and agree on installing/updating

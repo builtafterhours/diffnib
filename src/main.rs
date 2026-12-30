@@ -14,6 +14,8 @@ pub enum Provider {
     Anthropic,
     Codex,
     Openai,
+    GrokBuild,
+    GrokBuildApi,
     Cursor,
 }
 
@@ -24,6 +26,8 @@ impl Provider {
             Self::Anthropic => "anthropic",
             Self::Codex => "codex",
             Self::Openai => "openai",
+            Self::GrokBuild => "grok-build",
+            Self::GrokBuildApi => "grok-build-api",
             Self::Cursor => "cursor",
         }
     }
