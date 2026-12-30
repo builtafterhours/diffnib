@@ -622,8 +622,9 @@ cargo build --locked
 
 ### Releases
 
-Each merge to `main` builds and smoke-tests the Linux, macOS and Windows archives
-on the self-hosted `rootless-docker` runner, then creates a GitHub release with
+Only `jamesmdavies88` can trigger or rerun releases on `main` in `builtafterhours/diffnib`.
+Each eligible push builds and smoke-tests the Linux, macOS and Windows archives
+on a GitHub-hosted Ubuntu runner, then creates a GitHub release with
 the archives, checksums and installer. Releases queue rather than replacing
 pending merges. Tags determine the version: first `1.0.0`, then the next patch,
 with `1.0.9` followed by `1.1.0`. The version is stamped into the build only.
@@ -635,8 +636,7 @@ Add the repository Actions secret `ANTHROPIC_API_KEY` for release notes written
 by Claude Haiku (`claude-haiku-5-5`), following the software-factory pipeline.
 Commit messages and a changed-file summary are sent to Anthropic. Haiku's notes
 precede GitHub's generated PR list; a missing key or API failure falls back to
-GitHub-generated notes without blocking the release. PR builds never use the
-key or publish releases.
+GitHub-generated notes without blocking the release. Pull requests do not run this workflow.
 
 Provider contracts:
 [Claude Code CLI](https://code.claude.com/docs/en/cli-reference),

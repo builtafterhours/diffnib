@@ -4,23 +4,14 @@ name: release
 # start at 1.0.0, increment the patch, and roll patch 9 into the next minor. Dispatch on main for a major or retry.
 # A publishing run on a commit that does not contain the latest release tag, such as a retry of an older run, publishes nothing.
 # Versions are stamped only into the build; tags are created when publishing. Haiku notes use ANTHROPIC_API_KEY,
-# with GitHub-generated notes as a fallback. Pull requests build and smoke-test without publishing or using secrets.
+# with GitHub-generated notes as a fallback. Pull requests do not run this workflow.
 #
-# Everything is cross-compiled on the self-hosted Linux runner inside the cargo-zigbuild image
+# Everything is cross-compiled on a GitHub-hosted Linux runner inside the cargo-zigbuild image
 # (scripts/build-release.sh), so the runner needs only Docker: static musl binaries for Linux x86_64 and arm64, one
 # universal macOS binary, and Windows x86_64.
 on:
   push:
     branches: [main]
-  pull_request:
-    paths:
-      - ".github/workflows/release.yml"
-      - "scripts/build-release.sh"
-      - "scripts/release_*.py"
-      - "scripts/release-notes-requirements.txt"
-      - "install.sh"
-      - "Cargo.toml"
-      - "Cargo.lock"
   workflow_dispatch:
     inputs:
       bump:
@@ -33,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('release-pr-{0}', github.event.number) || 'release' }}
+  group: release
   cancel-in-progress: false
   # Keep pending merges rather than replacing them when several arrive during a build.
   queue: max
@@ -41,18 +32,20 @@ concurrency:
 jobs:
   release:
     # One job builds, checks and publishes, so the archives stay in this job's workspace until the release holds them.
-    # Pull requests from forks never run on the self-hosted runner.
-    if: github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, rootless-docker]
+    if: >-
+      github.repository == 'builtafterhours/diffnib' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'jamesmdavies88' &&
+      github.triggering_actor == 'jamesmdavies88'
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
       contents: write
-    env:
-      PUBLISH: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
@@ -63,16 +56,13 @@ jobs:
         env:
           BUMP: ${{ inputs.bump || 'next' }}
         run: |
-          git fetch --force --tags origin
-          if [ "$PUBLISH" = true ]; then
-            newer_tag="$(python3 scripts/release_version.py newer)"
-            if [ -n "$newer_tag" ]; then
-              echo "::warning::A newer release, $newer_tag, exists and this commit does not contain it, so nothing is published"
-              echo "release=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
+          newer_tag="$(python3 scripts/release_version.py newer)"
+          if [ -n "$newer_tag" ]; then
+            echo "::warning::A newer release, $newer_tag, exists and this commit does not contain it, so nothing is published"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          if [ "$PUBLISH" = true ] && [ "$BUMP" != major ] && \
+          if [ "$BUMP" != major ] && \
             git tag --points-at HEAD | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "This commit has already been released"
             echo "release=false" >> "$GITHUB_OUTPUT"
@@ -109,7 +99,7 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
 
       - name: Write the release notes
-        if: env.PUBLISH == 'true' && steps.version.outputs.release == 'true'
+        if: steps.version.outputs.release == 'true'
         id: notes
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -129,7 +119,7 @@ jobs:
           fi
 
       - name: Publish the release
-        if: env.PUBLISH == 'true' && steps.version.outputs.release == 'true'
+        if: steps.version.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
