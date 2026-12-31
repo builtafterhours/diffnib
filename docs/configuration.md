@@ -132,6 +132,24 @@ recommends it when a hook file already exists or is shared with other people. A
 program that brings its own older Git, as some Git GUIs do, ignores it; choose
 `--via file` for those.
 
+**Personal hooks.** For a named hook that lives entirely in your local Git
+configuration, use `diffnib setup --repo --via config` on Git 2.54 or newer.
+Git registers `hook.diffnib` for the `prepare-commit-msg` event. Your team can
+keep using its existing pre-commit checks without installing DiffNib.
+
+File-based hooks must use the name Git or the hook manager expects. When
+`setup` or `install` creates a personal file in the working tree, DiffNib adds
+a marked rule for just that path to `.git/info/exclude` if needed. For example,
+`/.githooks/prepare-commit-msg` leaves `.githooks/pre-commit` visible. The same
+applies to a personal Husky script or `lefthook-local.yml`. No rule is needed
+inside `.git/hooks`. DiffNib never edits the team's `.gitignore` or hides an
+existing team hook. If a repository rule explicitly includes the new file,
+DiffNib refuses that file installation and rolls back its local rule.
+
+`git add .` skips ignored files. Avoid force-adding a personal hook, which
+can contain your local executable path. Uninstall removes DiffNib's rule
+with the file unless another linked worktree still has that path.
+
 **Files you share.** A hook file that is committed with the repository never
 holds a path from your computer. Its lines do nothing unless `diffnib.enabled` is
 true in the Git configuration of the person committing, so nobody's changes are

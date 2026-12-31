@@ -2934,6 +2934,126 @@ fn install_refuses_a_hook_that_is_a_symlink_even_to_diffnib_own_script() {
 }
 
 #[test]
+fn new_personal_hook_stays_out_of_git_add_and_pre_commit_still_runs() {
+    let sandbox = Sandbox::new();
+    // Brackets are literal here, not a character class for the ignore rule.
+    let dir = "team hooks[1]";
+    sandbox.set_config("core.hooksPath", dir);
+    let check = sandbox.repo.join(dir).join("pre-commit");
+    let own = own_hook(&sandbox, &check);
+    let exclude = sandbox.repo.join(".git/info/exclude");
+    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+    let original = "# local rules\r\n/scratch";
+    fs::write(&exclude, original).unwrap();
+    let args = [REPO, &["--via", "file"]].concat();
+    let dry = assert_ok(&setup(&sandbox, &[&args[..], &["--dry-run"]].concat(), ""));
+    assert!(dry.contains("info/exclude"), "{dry}");
+    assert_eq!(fs::read_to_string(&exclude).unwrap(), original);
+    assert!(!check.with_file_name("prepare-commit-msg").exists());
+    let report = assert_ok(&setup(&sandbox, &args, ""));
+    assert!(!report.contains("to share it"), "{report}");
+    let once = fs::read(&exclude).unwrap();
+    assert_ok(&setup(&sandbox, &args, ""));
+    assert_eq!(fs::read(&exclude).unwrap(), once);
+    assert!(!sandbox.repo.join(".gitignore").exists());
+    sandbox.git(&["add", "."]);
+    assert_eq!(
+        sandbox.git(&["diff", "--cached", "--name-only"]),
+        "team hooks[1]/pre-commit\n"
+    );
+    assert_generates(&sandbox, "new.txt");
+    assert_eq!(times_own_hook_ran(&sandbox), 1);
+    uninstall(&sandbox, &[]);
+    assert_eq!(fs::read_to_string(&exclude).unwrap(), original);
+    assert_eq!(fs::read_to_string(&check).unwrap(), own);
+    assert!(!check.with_file_name("prepare-commit-msg").exists());
+}
+
+#[test]
+fn install_excludes_only_its_own_path_and_respects_existing_ignore_rules() {
+    for ignored in [false, true] {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("core.hooksPath", ".githooks");
+        let rule = if ignored {
+            "/.githooks/prepare-commit-msg\n"
+        } else {
+            "/build\n"
+        };
+        sandbox.stage(".gitignore", rule);
+        sandbox.install();
+        let source = sandbox.git(&["check-ignore", "-v", ".githooks/prepare-commit-msg"]);
+        assert!(
+            source.contains(if ignored {
+                ".gitignore:"
+            } else {
+                "info/exclude:"
+            }),
+            "{source}"
+        );
+        assert_eq!(
+            fs::read_to_string(sandbox.repo.join(".gitignore")).unwrap(),
+            rule
+        );
+        uninstall(&sandbox, &[]);
+        assert!(!sandbox.repo.join(".git/info/exclude").exists());
+    }
+}
+
+#[test]
+fn uninstall_keeps_the_exclusion_until_the_last_worktree_removes_its_hook() {
+    let sandbox = Sandbox::new();
+    let other = sandbox.path("other");
+    sandbox.git(&[
+        "worktree",
+        "add",
+        "--detach",
+        other.to_str().unwrap(),
+        "HEAD",
+    ]);
+    sandbox.set_config("core.hooksPath", ".githooks");
+    let in_other = |action: &str| {
+        let output = sandbox
+            .command(DIFFNIB)
+            .current_dir(&other)
+            .arg(action)
+            .output()
+            .unwrap();
+        assert_ok(&output);
+    };
+    sandbox.install();
+    in_other("install");
+    let exclude = sandbox.repo.join(".git/info/exclude");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&exclude)
+        .unwrap()
+        .write_all(b"/scratch\n")
+        .unwrap();
+    uninstall(&sandbox, &[]);
+    assert!(other.join(".githooks/prepare-commit-msg").is_file());
+    assert_eq!(
+        sandbox.git(&["-C", other.to_str().unwrap(), "status", "--porcelain"]),
+        ""
+    );
+    in_other("uninstall");
+    assert_eq!(fs::read(&exclude).unwrap(), b"/scratch\n");
+}
+
+#[test]
+fn explicit_gitignore_inclusion_cannot_expose_a_personal_hook() {
+    let sandbox = Sandbox::new();
+    sandbox.set_config("core.hooksPath", ".githooks");
+    sandbox.stage(".gitignore", "!/.githooks/prepare-commit-msg\n");
+    let before = sandbox.config_bytes();
+    let output = setup(&sandbox, &[REPO, &["--via", "file"]].concat(), "");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ignore"));
+    assert_eq!(sandbox.config_bytes(), before);
+    assert!(!sandbox.repo.join(".githooks/prepare-commit-msg").exists());
+    assert!(!sandbox.repo.join(".git/info/exclude").exists());
+}
+
+#[test]
 fn committed_hooks_directory_runs_diffnib_only_for_people_who_opted_in() {
     let sandbox = Sandbox::new();
     let hook = sandbox.repo.join(".githooks/prepare-commit-msg");
@@ -3027,6 +3147,10 @@ fn lefthook_gets_a_personal_file_and_an_existing_one_is_not_edited() {
     let stderr = assert_ok(&setup(&sandbox, &args, ""));
     assert!(stderr.contains("lefthook install"), "{stderr}");
     assert!(fs::read_to_string(&local).unwrap().contains(DIFFNIB));
+    assert_eq!(
+        sandbox.git(&["check-ignore", "lefthook-local.yml"]),
+        "lefthook-local.yml\n"
+    );
     uninstall(&sandbox, &[]);
     assert!(!local.exists());
 

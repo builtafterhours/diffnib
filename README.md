@@ -51,7 +51,9 @@ choice for each provider. [See how model selection works](docs/configuration.md#
 
 `diffnib setup` lists every change and makes none until you say yes. It works
 beside the hooks you already have, in `.git/hooks`, a committed directory such as
-`.githooks`, Husky, pre-commit or Lefthook. See
+`.githooks`, Husky, pre-commit or Lefthook. When DiffNib creates a personal hook
+in the working tree, it keeps it out of `git add .` with a local ignore rule.
+Your team's `.gitignore` stays unchanged. See
 [guided setup](docs/configuration.md#guided-setup). `diffnib uninstall` undoes it.
 
 Review the generated message, then save and close your Git editor to complete the

@@ -192,7 +192,10 @@ Omit `--model MODEL` only when intentionally using an optional provider default.
 Settings are saved in **local** Git config. Setup works beside `.git/hooks`, a
 committed directory such as `.githooks`, Husky, pre-commit and Lefthook; see
 [guided setup](configuration.md#guided-setup). Add `--via file` or `--via config`
-if the user prefers one. With `--via file`, a committed hook file changes for
+if the user prefers one. A personal hook in the working tree should be
+ignored locally. Check it with `git check-ignore -v -- PATH`. Leave the
+team's `.gitignore` alone and never force-add a personal hook.
+With `--via file`, a committed hook file changes for
 everyone who has the repository: get agreement before you leave that change in the
 work tree, and do not commit it yourself. If setup refuses, report its reason; do
 not move or rewrite the user's hook to get past it.
