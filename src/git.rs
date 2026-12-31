@@ -130,17 +130,27 @@ pub fn ignores(path: &Path) -> Result<bool> {
 
 /// Whether the file is in the index, so other people get it with the repository.
 pub fn tracks(path: &Path) -> Result<bool> {
-    succeeds(&["ls-files", "--error-unmatch", "--"], path)
+    succeeds(
+        &["--literal-pathspecs", "ls-files", "--error-unmatch", "--"],
+        path,
+    )
 }
 
 fn succeeds(args: &[&str], path: &Path) -> Result<bool> {
-    Ok(Command::new("git")
+    let status = Command::new("git")
         .args(args)
         .arg(path)
         .output()
         .context("cannot run git")?
-        .status
-        .success())
+        .status;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "cannot check Git tracking or ignore rules for {}",
+            path.display()
+        ),
+    }
 }
 
 /// The marker the installed Git puts before its own comment lines, byte for byte.

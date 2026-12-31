@@ -306,7 +306,7 @@ fn choose_place(
                     };
                     let choices = [
                         format!("In {} ({effect})", repo.path.display()),
-                        "In this clone's Git configuration (no hook file changes; needs Git 2.54 or \
+                        "As hook.diffnib in this clone's Git configuration (no file changes, needs Git 2.54 or \
                          newer in every program you commit from)"
                             .to_owned(),
                     ];
@@ -523,9 +523,7 @@ pub async fn run(options: &Options) -> Result<()> {
     if !lookup || catalogue.models.is_empty() {
         check_key(provider, asking && !lookup)?;
     }
-    if changes.iter().any(
-        |change| matches!(change, Change::Write { path, .. } if path.ends_with("lefthook-local.yml")),
-    ) {
+    if changes.iter().any(Change::writes_lefthook_config) {
         report("Now run lefthook install, and keep lefthook-local.yml out of your commits.");
     }
     if let Some(path) = committed {

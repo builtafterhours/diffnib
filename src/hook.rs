@@ -200,10 +200,9 @@ pub fn install(provider: Option<Provider>, model: Option<&str>) -> Result<()> {
     if model.is_some_and(|model| model.trim().is_empty()) {
         bail!("model cannot be empty");
     }
-    git::output(&["rev-parse", "--show-toplevel"])?;
+    let top = git::output(&["rev-parse", "--show-toplevel"])?;
     let path = git::hook_path("prepare-commit-msg")?;
-    check_existing(&path)?;
-    place::write(&path, &script(&executable()?, ""), true)?;
+    place::install_file(Path::new(top.trim_end()), &path, &executable()?)?;
     if let Some(provider) = provider {
         git::output(&["config", "--local", "diffnib.provider", provider.name()])?;
     }

@@ -2,6 +2,8 @@
 //! such as `.githooks`, Husky, pre-commit or Lefthook), Git's own configuration, or a directory
 //! shared by every repository. Everything is worked out as a list of changes first, so that
 //! `diffnib setup` can show it and a refusal comes before anything is written.
+mod exclude;
+
 use crate::{git, hook};
 use anyhow::{Context, Result, bail};
 use std::{
@@ -50,6 +52,7 @@ const FORWARDED: &[&str] = &[
 
 /// One thing setup or uninstall will do.
 pub enum Change {
+    Private(exclude::PrivateFile),
     Write {
         path: PathBuf,
         /// What the file held when the change was planned; None when it did not exist.
@@ -73,8 +76,20 @@ pub enum Change {
 }
 
 impl Change {
+    pub fn writes_lefthook_config(&self) -> bool {
+        match self {
+            Self::Write { path, .. } => path.ends_with("lefthook-local.yml"),
+            Self::Private(file) => file
+                .change
+                .as_deref()
+                .is_some_and(Self::writes_lefthook_config),
+            _ => false,
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
+            Self::Private(file) => file.describe(),
             Self::Write { path, before, .. } => {
                 let verb = if before.is_some() { "update" } else { "create" };
                 format!("{verb} {}", path.display())
@@ -92,6 +107,7 @@ impl Change {
 
     pub fn apply(&self) -> Result<()> {
         match self {
+            Self::Private(file) => file.apply(),
             Self::Write {
                 path,
                 before,
@@ -267,6 +283,7 @@ pub struct Repo {
     /// Run by a manager through `sh`, so it needs neither a shebang nor permission to execute.
     sourced: bool,
     lefthook: bool,
+    location: Option<exclude::Location>,
 }
 
 const LEFTHOOK_CONFIGS: &[&str] = &[
@@ -312,6 +329,7 @@ impl Repo {
             borrowed,
             sourced: false,
             lefthook: false,
+            location: None,
         };
         let folder = hooks.file_name().and_then(|name| name.to_str());
         if LEFTHOOK_CONFIGS.iter().any(|name| top.join(name).is_file()) {
@@ -350,15 +368,15 @@ impl Repo {
                  run git config core.hooksPath {unused} and then diffnib setup again"
             ));
         }
-        let common = PathBuf::from(
-            git::output(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim_end(),
-        );
-        let path = resolved(&repo.path);
-        // Lefthook's local file is meant for one person, whether or not an ignore rule names it.
-        repo.shared = !repo.lefthook
-            && path.starts_with(resolved(&top))
-            && !path.starts_with(resolved(&common))
-            && !git::ignores(&repo.path)?;
+        repo.location = exclude::location(&top, &repo.path)?;
+        if repo.location.is_some() && !repo.lefthook {
+            // Existing user files remain shareable. A new file belongs only to this clone.
+            let ours = hook::managed(&repo.path)
+                || fs::read_to_string(&repo.path)
+                    .is_ok_and(|text| text == format!("#!/bin/sh\n{}", block("", true)));
+            repo.shared = git::tracks(&repo.path)?
+                || (repo.path.exists() && !ours && !git::ignores(&repo.path)?);
+        }
         Ok(repo)
     }
 
@@ -371,13 +389,23 @@ impl Repo {
                 self.path.display()
             );
         }
-        if self.lefthook {
-            return lefthook_changes(&self.path, executable);
-        }
-        let mut changes: Vec<Change> =
+        let mut file = if self.lefthook {
+            lefthook_changes(&self.path, executable)?
+        } else {
+            if self.shared && (!self.path.exists() || hook::managed(&self.path)) {
+                bail!(
+                    "{} is tracked; use diffnib setup --via config",
+                    self.path.display()
+                );
+            }
             hook_file(&self.path, executable, self.shared, self.sourced)?
-                .into_iter()
-                .collect();
+        };
+        if !self.shared
+            && let Some(location) = &self.location
+        {
+            file = exclude::PrivateFile::plan(&self.path, location, file)?;
+        }
+        let mut changes: Vec<Change> = file.into_iter().collect();
         if self.shared {
             changes.push(Change::Set {
                 scope: "local",
@@ -390,11 +418,30 @@ impl Repo {
 
     /// Whether the plan is a new file of DiffNib's own that only this clone sees.
     pub fn is_plain(&self) -> bool {
-        !self.shared
+        self.location.is_none()
             && !self.borrowed
             && !self.lefthook
             && (!self.path.exists() || hook::managed(&self.path))
     }
+}
+
+/// Plain install uses the effective Git path directly, even with a hook manager.
+pub fn install_file(top: &Path, path: &Path, executable: &str) -> Result<()> {
+    let before = read(path)?;
+    hook::check_existing(path)?;
+    let mut change = Some(Change::Write {
+        path: path.into(),
+        before,
+        after: hook::script(executable, ""),
+        executable: true,
+    });
+    if let Some(location) = exclude::location(top, path)? {
+        change = exclude::PrivateFile::plan(path, &location, change)?;
+    }
+    if let Some(change) = change {
+        change.apply()?;
+    }
+    Ok(())
 }
 
 /// The change to one hook file, or None when it already holds what it should.
@@ -446,7 +493,7 @@ fn is_executable(path: &Path) -> bool {
     path.exists()
 }
 
-fn lefthook_changes(path: &Path, executable: &str) -> Result<Vec<Change>> {
+fn lefthook_changes(path: &Path, executable: &str) -> Result<Option<Change>> {
     // Lefthook leaves {2} as it is when Git names no source; the hook command knows that text.
     let command = format!(
         "{} hook \"{{1}}\" \"{{2}}\" || true",
@@ -456,19 +503,19 @@ fn lefthook_changes(path: &Path, executable: &str) -> Result<Vec<Change>> {
     let after = format!("{LEFTHOOK_MARKER}\n{hook}");
     let before = read(path)?;
     match &before {
-        Some(bytes) if *bytes == after.as_bytes() => return Ok(Vec::new()),
+        Some(bytes) if *bytes == after.as_bytes() => return Ok(None),
         Some(bytes) if !bytes.starts_with(LEFTHOOK_MARKER.as_bytes()) => bail!(
             "{} already exists; add this to it yourself, then run lefthook install:\n{hook}",
             path.display()
         ),
         _ => (),
     }
-    Ok(vec![Change::Write {
+    Ok(Some(Change::Write {
         path: path.to_owned(),
         before,
         after,
         executable: false,
-    }])
+    }))
 }
 
 /// The changes that have Git itself run DiffNib, beside whatever hook files a repository has.
@@ -662,8 +709,8 @@ pub fn repo_removal() -> Result<(Vec<Change>, Option<String>)> {
             key: "diffnib.enabled",
         });
     }
-    let global = global_directory()?;
-    if effective.parent().map(resolved) == Some(resolved(&global)) {
+    let global = effective.parent().map(resolved) == Some(resolved(&global_directory()?));
+    if global {
         note = Some(
             "the hook that remains serves all your repositories: turn it off here with \
              git config diffnib.enabled false, or everywhere with diffnib uninstall --global"
@@ -672,6 +719,7 @@ pub fn repo_removal() -> Result<(Vec<Change>, Option<String>)> {
     } else if repo.lefthook {
         if let Some(before) = read(&repo.path)?
             && before.starts_with(LEFTHOOK_MARKER.as_bytes())
+            && !git::tracks(&repo.path)?
         {
             note = Some("run lefthook install to update its hooks".into());
             changes.push(Change::Remove {
@@ -679,25 +727,37 @@ pub fn repo_removal() -> Result<(Vec<Change>, Option<String>)> {
                 before,
             });
         }
+    } else if repo.location.is_some() && git::tracks(&repo.path)? {
+        // Other people may rely on the committed lines, which do nothing without opting in.
+        if fs::read_to_string(&repo.path).is_ok_and(|text| text.contains(BEGIN)) {
+            note = Some(format!(
+                "DiffNib's lines stay in {}, which is committed; they run only for people who opted in",
+                repo.path.display()
+            ));
+        }
     } else {
-        if git::tracks(&repo.path)? && !hook::managed(&repo.path) {
-            // Other people may rely on the committed lines, which do nothing without opting in.
-            if fs::read_to_string(&repo.path).is_ok_and(|text| text.contains(BEGIN)) {
-                note = Some(format!(
-                    "DiffNib's lines stay in {}, which is committed; they run only for people who opted in",
-                    repo.path.display()
-                ));
-            }
-        } else {
-            changes.extend(removal(&repo.path)?);
-        }
-        // `diffnib install` may have written to the effective path beside a manager's file.
-        if effective != repo.path && hook::managed(&effective) {
+        changes.extend(removal(&repo.path)?);
+    }
+    let mut locations = Vec::new();
+    if let Some(location) = repo.location
+        && changes
+            .iter()
+            .any(|change| matches!(change, Change::Remove {path,..} if path == &repo.path))
+    {
+        locations.push(location);
+    }
+    // `diffnib install` may have written the effective hook beside a manager's file.
+    if !global && effective != repo.path && hook::managed(&effective) {
+        let top = git::output(&["rev-parse", "--show-toplevel"])?;
+        let location = exclude::location(Path::new(top.trim_end()), &effective)?;
+        if location.is_none() || !git::tracks(&effective)? {
             changes.extend(removal(&effective)?);
+            locations.extend(location);
         }
-        if changes.is_empty() && note.is_none() {
-            hook::check_existing(&effective)?;
-        }
+    }
+    changes.extend(exclude::removal(&locations)?);
+    if !repo.lefthook && changes.is_empty() && note.is_none() {
+        hook::check_existing(&effective)?;
     }
     Ok((changes, note))
 }
