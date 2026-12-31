@@ -30,6 +30,22 @@ impl From<ApiProvider> for Provider {
 }
 
 impl ApiProvider {
+    /// The provider's API credentials, or None for one that uses its CLI's login.
+    pub fn of(provider: Provider) -> Option<Self> {
+        match provider {
+            Provider::Anthropic => Some(Self::Anthropic),
+            Provider::Openai => Some(Self::Openai),
+            Provider::GrokBuildApi => Some(Self::GrokBuildApi),
+            Provider::Cursor => Some(Self::Cursor),
+            Provider::ClaudeCode | Provider::Codex | Provider::GrokBuild => None,
+        }
+    }
+
+    /// Whether the environment has a key, without looking at its value or the saved one.
+    pub fn in_environment(self) -> bool {
+        env::var_os(self.variable()).is_some()
+    }
+
     fn name(self) -> &'static str {
         Provider::from(self).name()
     }

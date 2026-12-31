@@ -58,9 +58,10 @@ two separate activation scopes:
 
 1. **Global command, selected repositories (recommended):** install the binary
    once, then enable the hook only in repositories they choose.
-2. **Global command and shared hook:** enable ordinary commits across existing
-   and future repositories without a local hooks-path override. This changes
-   hook lookup for **all Git hooks**, not just DiffNib, and broadens data sharing.
+2. **Global command and hook in all repositories:** enable ordinary commits across
+   existing and future repositories. This broadens data sharing. With Git older
+   than 2.54 it also changes where Git looks for **all hooks**, and DiffNib passes
+   them on to each repository's own.
 
 In the target non-bare repository, inspect:
 
@@ -76,8 +77,8 @@ git rev-parse --git-path hooks/prepare-commit-msg
 Inspect the resolved hook's existence, ownership marker, and symlink status
 without executing it. Check relevant local and global settings separately before
 changing them. A shared directory may already be active even when the user asks
-for a per-repository installation. `diffnib install` follows the effective
-`core.hooksPath`; do not assume it writes `.git/hooks`.
+for a per-repository installation. `diffnib setup --repo --yes --dry-run` shows
+which hooks the repository uses and what setup would change, without changing it.
 
 ## 2. Install The Binary And PATH
 
@@ -88,23 +89,17 @@ system directory only when explicitly requested and authorized.
 
 With a source checkout, inspect and run its `install.sh`. Otherwise download the
 release installer into a temporary directory, inspect it, then run it. For
-example, with the GitHub CLI:
+example:
 
 ```sh
-gh auth status
 installer_dir="$(mktemp -d)"
-gh release download --repo builtafterhours/diffnib \
-  --pattern install.sh --output "$installer_dir/install.sh"
+curl -fsSL -o "$installer_dir/install.sh" \
+  https://github.com/builtafterhours/diffnib/releases/latest/download/install.sh
 # Inspect the downloaded script before executing it.
 sh "$installer_dir/install.sh" --dir "$HOME/.local/bin"
 ```
 
-Stop if downloading fails; do not run a missing or partial script. While the
-repository is private, the user needs a GitHub account with repository access and
-must complete `gh auth login` themselves if needed. For a public repository, the
-release installer can also be downloaded from
-`https://github.com/builtafterhours/diffnib/releases/latest/download/install.sh`
-using curl or wget with HTTP failures treated as errors. The installer selects
+Stop if downloading fails; do not run a missing or partial script. The installer selects
 the archive and checks its SHA-256 against the release's `SHA256SUMS`. Never
 bypass a checksum failure. A pinned release can use `--version X.Y.Z`; use an
 actual published version, not the placeholder. Remove your temporary installer
@@ -185,45 +180,36 @@ paths with the agreed values before running them.
 
 ### Selected Repositories
 
-From each approved repository, when its effective hook path is safe to use:
+Show the user the plan first, then make the changes once they agree:
 
 ```sh
-diffnib install --provider PROVIDER --model MODEL
+diffnib setup --repo --yes --provider PROVIDER --model MODEL --dry-run
+diffnib setup --repo --yes --provider PROVIDER --model MODEL
 ```
 
-Omit `--model MODEL` only when intentionally using an optional provider default
-and no incompatible saved model applies. Install flags write **local** Git config.
-If an unrelated hook exists, stop and agree on hook-manager integration or manual
-chaining with `diffnib hook "$@"`; do not overwrite the hook. If the effective
-directory is shared, resolve that scope conflict before installation.
+Omit `--model MODEL` only when intentionally using an optional provider default.
+Settings are saved in **local** Git config. Setup works beside `.git/hooks`, a
+committed directory such as `.githooks`, Husky, pre-commit and Lefthook; see
+[guided setup](configuration.md#guided-setup). Add `--via file` or `--via config`
+if the user prefers one. With `--via file`, a committed hook file changes for
+everyone who has the repository: get agreement before you leave that change in the
+work tree, and do not commit it yourself. If setup refuses, report its reason; do
+not move or rewrite the user's hook to get past it.
 
-### Shared Hook Across Repositories
+### All Repositories
 
-Obtain explicit approval for the global defaults, global hooks-path change, and
-data-sharing scope. Record the prior global values. Preserve any existing shared
-hooks and repository hook managers; do not replace their setup automatically.
+Obtain explicit approval for the global settings and the data-sharing scope, and
+record the prior global values:
 
 ```sh
-git config --global diffnib.provider PROVIDER
-git config --global diffnib.model MODEL
-git config --global core.hooksPath "$HOME/.config/diffnib/hooks"
+diffnib setup --global --yes --provider PROVIDER --model MODEL --dry-run
+diffnib setup --global --yes --provider PROVIDER --model MODEL
 ```
 
-Omit the model-setting command only for a deliberately chosen optional default,
-after resolving any old model. From an agreed existing non-bare repository, check
-that `git rev-parse --git-path hooks/prepare-commit-msg` resolves into the intended
-shared directory. Local, worktree, or included config can override the global
-path. If it resolves elsewhere, stop and resolve that override with permission;
-do not claim the global hook was installed. Then run:
-
-```sh
-diffnib install
-```
-
-Do not pass provider/model flags here: they would create local overrides. Existing
-local DiffNib values still win over global defaults, and repositories with their
-own hooks paths do not automatically use the shared hook. Explain that switching
-global hooks lookup can bypass existing per-repository hooks of every type.
+Existing local DiffNib values still win over global ones. Relay what setup prints
+at the end: with an older Git, repositories that set their own hooks path need
+`diffnib setup --repo` too. `git config diffnib.enabled false` leaves one
+repository out.
 
 ## 5. Verify Without Committing
 
@@ -259,13 +245,9 @@ verification passed or skipped, and anything the user still needs to complete.
 
 Explain the applicable rollback, using the values you recorded:
 
-- A selected-repository hook can be removed with `diffnib uninstall` from that
-  repository. This retains provider/model configuration.
-- For a shared hook, `diffnib uninstall` removes it for **all** repositories using
-  that path. Run it from a repository resolving to that shared path before
-  restoring the prior global `core.hooksPath` (or unsetting it if previously
-  absent). Never use shared uninstall to opt out just one repository; consult the
-  configuration guide for an opt-out preserving that repository's hooks/worktrees.
+- `diffnib uninstall` in a repository removes DiffNib from it, and
+  `diffnib uninstall --global` undoes a setup for all repositories. Both leave
+  other hooks as they were and retain provider/model configuration.
 - Restore only the provider/model settings and shell PATH edits changed during
   this setup. An unset Git key can return nonzero if already absent.
 - `diffnib auth logout --provider PROVIDER` removes that provider's saved key for

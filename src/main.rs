@@ -1,8 +1,10 @@
 mod auth;
 mod git;
 mod hook;
+mod place;
 mod provider;
 mod rules;
+mod setup;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -59,6 +61,8 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Set DiffNib up step by step, in one repository or all of them, beside any hooks you have.
+    Setup(setup::Options),
     /// Install a repository-local prepare-commit-msg hook.
     Install {
         #[arg(long, value_enum)]
@@ -66,8 +70,12 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
     },
-    /// Remove only a hook installed by DiffNib.
-    Uninstall,
+    /// Remove only what DiffNib installed.
+    Uninstall {
+        /// Undo a setup for all repositories instead of this one.
+        #[arg(long)]
+        global: bool,
+    },
     /// Called by Git; failures leave the original message untouched.
     #[command(hide = true)]
     Hook {
@@ -159,7 +167,8 @@ async fn run(command: Command) -> Result<()> {
             print!("{}", generate(&Settings::load(provider, model)?).await?);
         }
         Command::Install { provider, model } => hook::install(provider, model.as_deref())?,
-        Command::Uninstall => hook::uninstall()?,
+        Command::Setup(options) => setup::run(&options)?,
+        Command::Uninstall { global } => hook::uninstall(global)?,
         Command::Hook {
             message_file,
             source,

@@ -1,9 +1,9 @@
-use crate::{Provider, Settings, generate, git};
+use crate::{Provider, Settings, generate, git, place};
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use std::{cell::OnceCell, fs, io::Write, path::Path};
 
-const MARKER: &str = "# Installed by DiffNib v1";
+pub const MARKER: &str = "# Installed by DiffNib v1";
 /// Git's line separating the message from the diff it appends for a verbose commit.
 const SCISSORS: &str = "------------------------ >8 ------------------------";
 /// Git's identity for a sign-off or its author line, as `Name <email>` bytes.
@@ -123,27 +123,27 @@ fn is_signed_off_empty_message(
         && is_empty_message(after, comment, cleanup, author)
 }
 
-fn managed(path: &Path) -> bool {
+pub fn managed(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|s| s.lines().nth(1) == Some(MARKER))
 }
 
-fn check_existing(path: &Path) -> Result<()> {
+pub fn check_existing(path: &Path) -> Result<()> {
     if fs::symlink_metadata(path).is_ok() && (path.is_symlink() || !managed(path)) {
         bail!(
-            "refusing to overwrite or remove existing hook {}",
+            "refusing to overwrite or remove existing hook {}; diffnib setup can work beside it",
             path.display()
         );
     }
     Ok(())
 }
 
-fn quote(value: &str) -> String {
+pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Reports after a change has been written. The caller may have closed stderr, and the change
 /// still stands, so a failed write is ignored instead of panicking with the install half done.
-fn report(message: &str) {
+pub fn report(message: &str) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
 
@@ -175,14 +175,8 @@ fn warn_missing_model() {
     ));
 }
 
-pub fn install(provider: Option<Provider>, model: Option<&str>) -> Result<()> {
-    // Checked first, so a refused install changes nothing: no hook, no directory, no configuration.
-    if model.is_some_and(|model| model.trim().is_empty()) {
-        bail!("model cannot be empty");
-    }
-    git::output(&["rev-parse", "--show-toplevel"])?;
-    let path = git::path("hooks/prepare-commit-msg")?;
-    check_existing(&path)?;
+/// This program's own path, as hooks will name it.
+pub fn executable() -> Result<String> {
     let executable = std::env::current_exe()?.canonicalize()?;
     let executable = executable
         .to_str()
@@ -190,21 +184,26 @@ pub fn install(provider: Option<Provider>, model: Option<&str>) -> Result<()> {
     if executable.contains(['\n', '\r']) {
         bail!("executable path cannot contain newlines");
     }
-    let script = format!(
-        "#!/bin/sh\n{MARKER}\nif [ \"${{DIFFNIB_SKIP:-}}\" = 1 ]; then exit 0; fi\n{} hook \"$@\" || {{\n  printf '%s\\n' 'diffnib: hook unavailable; write your message normally' >&2\n}}\nexit 0\n",
+    Ok(executable.to_owned())
+}
+
+/// A hook file that is all DiffNib's. `then` is shell that runs after it, also when it is skipped.
+pub fn script(executable: &str, then: &str) -> String {
+    format!(
+        "#!/bin/sh\n{MARKER}\nif [ \"${{DIFFNIB_SKIP:-}}\" != 1 ]; then\n  {} hook \"$@\" || {{\n    printf '%s\\n' 'diffnib: hook unavailable; write your message normally' >&2\n  }}\nfi\n{then}exit 0\n",
         quote(executable)
-    );
-    let parent = path.parent().context("hook has no parent directory")?;
-    fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(script.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o755))?;
+    )
+}
+
+pub fn install(provider: Option<Provider>, model: Option<&str>) -> Result<()> {
+    // Checked first, so a refused install changes nothing: no hook, no directory, no configuration.
+    if model.is_some_and(|model| model.trim().is_empty()) {
+        bail!("model cannot be empty");
     }
-    file.persist(&path).context("cannot install hook")?;
+    git::output(&["rev-parse", "--show-toplevel"])?;
+    let path = git::hook_path("prepare-commit-msg")?;
+    check_existing(&path)?;
+    place::write(&path, &script(&executable()?, ""), true)?;
     if let Some(provider) = provider {
         git::output(&["config", "--local", "diffnib.provider", provider.name()])?;
     }
@@ -216,18 +215,33 @@ pub fn install(provider: Option<Provider>, model: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub fn uninstall() -> Result<()> {
-    let path = git::path("hooks/prepare-commit-msg")?;
-    check_existing(&path)?;
-    if path.exists() {
-        fs::remove_file(&path)?;
+pub fn uninstall(global: bool) -> Result<()> {
+    let (changes, note) = if global {
+        (place::global_removal()?, None)
+    } else {
+        place::repo_removal()?
+    };
+    for change in &changes {
+        change.apply()?;
     }
-    report("diffnib: removed hook (configuration retained)");
+    for line in place::describe(&changes)? {
+        report(&format!("diffnib: {line}"));
+    }
+    if let Some(note) = note {
+        report(&format!("diffnib: {note}"));
+    }
+    report(if changes.is_empty() {
+        "diffnib: nothing to remove"
+    } else {
+        "diffnib: removed hook (provider and model settings retained)"
+    });
     Ok(())
 }
 
 pub async fn prepare(path: &Path, source: Option<&str>) -> Result<()> {
-    if std::env::var("DIFFNIB_SKIP").as_deref() == Ok("1") || source.is_some() {
+    // Lefthook passes its placeholder on unchanged when Git names no source.
+    let source = source.filter(|source| *source != "{2}");
+    if std::env::var("DIFFNIB_SKIP").as_deref() == Ok("1") || source.is_some() || !git::enabled()? {
         return Ok(());
     }
     let original = fs::read(path).context("cannot read commit message file")?;
