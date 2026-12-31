@@ -34,25 +34,29 @@ Ensure that directory is on your `PATH`. See the [installation guide](docs/confi
 for other locations and building from source.
 
 ```sh
-# While the repository is private, this needs the GitHub CLI signed in (gh auth login).
-gh release download --repo builtafterhours/diffnib --pattern install.sh --output - | sh
+curl -fsSL https://github.com/builtafterhours/diffnib/releases/latest/download/install.sh | sh
 
-# Save your Anthropic API key once at the hidden prompt.
-diffnib auth login --provider anthropic
-
-# Enable DiffNib in the repository where you want to use it.
+# Answer a few questions: this repository or all of them, provider, model, and where the hook goes.
 cd /path/to/your/repo
-diffnib install --provider anthropic --model claude-haiku-5-5
+diffnib setup
 
 git add .
 git commit
 ```
 
-This example uses the Anthropic API and the Haiku model used in the benchmarks
-below. It requires API access to that model and incurs normal provider usage charges.
-On macOS, the key is stored in Keychain. Review the message, then save and close
-your Git editor to complete the commit. DiffNib does not stage files or create a
-commit itself.
+Choose a provider, then pick a model by number or type its ID. Setup asks the
+provider for its model list without sending your changes. It remembers your
+choice for each provider. [See how model selection works](docs/configuration.md#choosing-a-model).
+
+`diffnib setup` lists every change and makes none until you say yes. It works
+beside the hooks you already have, in `.git/hooks`, a committed directory such as
+`.githooks`, Husky, pre-commit or Lefthook. See
+[guided setup](docs/configuration.md#guided-setup). `diffnib uninstall` undoes it.
+
+Review the generated message, then save and close your Git editor to complete the
+commit. DiffNib does not stage files or create a commit itself. API providers
+charge for requests; the benchmarks below use the Anthropic API with
+`claude-haiku-5-5`.
 
 Use `git commit` **without `-m`**: explicit messages are preserved, not replaced.
 To preview without committing, run `diffnib generate`. To skip once, use
@@ -62,7 +66,7 @@ Large staged diffs are automatically abbreviated, with changed-file activity
 and bounded patch excerpts, rather than stopping the commit. See
 [large staged diffs](docs/configuration.md#large-staged-diffs) for the accuracy tradeoff.
 
-Installing opts that repository into sending staged patch contents and recent
+Setting DiffNib up opts that repository, or all of them if you choose so, into sending staged patch contents and recent
 commit message examples to your selected provider. Secrets are not redacted.
 See [privacy and execution](docs/configuration.md#privacy-and-execution) before
 enabling it on sensitive repositories.
@@ -86,7 +90,7 @@ and network latency vary.
 
 - [Agent installation instructions](docs/agent-installation.md): give an agent this guide for guided binary, provider/model, and global hook setup.
 - [Full configuration guide](docs/configuration.md): every setting, precedence, and examples.
-- [Global setup and shared hooks](docs/configuration.md#one-shared-hook-for-all-repositories).
+- [Guided setup](docs/configuration.md#guided-setup): one repository or all, and how each kind of hook is handled.
 - [Saved API keys](docs/configuration.md#save-an-api-key-once).
 - [Claude Code models](docs/configuration.md#claude-code) and [Codex CLI models](docs/configuration.md#codex-cli).
 - [Commit style, tickets, and repo rules](docs/configuration.md#commit-style-and-tickets).

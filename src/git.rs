@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     collections::HashMap,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::OnceLock,
 };
@@ -44,6 +44,103 @@ pub fn config(key: &str) -> Result<Option<String>> {
         .as_ref()
         .map_err(|message| anyhow::anyhow!("{message}"))?;
     Ok(values.get(&key.to_ascii_lowercase()).cloned())
+}
+
+/// Whether the person has left DiffNib on here. Any of Git's words for false in `diffnib.enabled`
+/// turns off a hook that serves every repository.
+pub fn enabled() -> Result<bool> {
+    Ok(!config("diffnib.enabled")?.is_some_and(|value| {
+        ["false", "no", "off", "0", ""].contains(&value.to_ascii_lowercase().as_str())
+    }))
+}
+
+/// The value Git holds now in one scope ("local", "global" or "system"), or None. Unlike
+/// `config`, it sees what this process has just written.
+pub fn get(scope: &str, key: &str) -> Result<Option<String>> {
+    let scope = format!("--{scope}");
+    optional(&["config", &scope, "--get", key])
+}
+
+/// The value that counts here, whichever scope it comes from.
+pub fn effective(key: &str) -> Result<Option<String>> {
+    optional(&["config", "--get", key])
+}
+
+/// Git's answer without its line ending, or None when it exits 1 to say there is none.
+fn optional(args: &[&str]) -> Result<Option<String>> {
+    let output = Command::new("git")
+        .args(args)
+        .output()
+        .context("cannot run git")?;
+    match output.status.code() {
+        Some(0) => {
+            let text = String::from_utf8(output.stdout).context("Git output is not UTF-8")?;
+            Ok(Some(text.strip_suffix('\n').unwrap_or(&text).to_owned()))
+        }
+        Some(1) => Ok(None),
+        _ => bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+/// The scope `core.hooksPath` takes effect from, or None when it is not set.
+pub fn hooks_path_scope() -> Result<Option<String>> {
+    Ok(
+        optional(&["config", "--show-scope", "--get", "core.hooksPath"])?
+            .and_then(|line| line.split_once('\t').map(|(scope, _)| scope.to_owned())),
+    )
+}
+
+/// The global `core.hooksPath` with `~` expanded.
+pub fn global_hooks_path() -> Result<Option<PathBuf>> {
+    Ok(optional(&[
+        "config",
+        "--global",
+        "--type=path",
+        "--get",
+        "core.hooksPath",
+    ])?
+    .map(PathBuf::from))
+}
+
+/// Whether this Git runs hooks named in its configuration, as Git does from 2.54.
+pub fn has_config_hooks() -> Result<bool> {
+    let text = output(&["version"])?;
+    let mut numbers = text
+        .split_whitespace()
+        .nth(2)
+        .unwrap_or_default()
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let version = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+    Ok(version >= (2, 54))
+}
+
+pub fn in_work_tree() -> bool {
+    output(&["rev-parse", "--is-inside-work-tree"]).is_ok_and(|text| text.trim() == "true")
+}
+
+/// Whether Git leaves the file out of commits because an ignore rule names it.
+pub fn ignores(path: &Path) -> Result<bool> {
+    succeeds(&["check-ignore", "--quiet", "--"], path)
+}
+
+/// Whether the file is in the index, so other people get it with the repository.
+pub fn tracks(path: &Path) -> Result<bool> {
+    succeeds(&["ls-files", "--error-unmatch", "--"], path)
+}
+
+fn succeeds(args: &[&str], path: &Path) -> Result<bool> {
+    Ok(Command::new("git")
+        .args(args)
+        .arg(path)
+        .output()
+        .context("cannot run git")?
+        .status
+        .success())
 }
 
 /// The marker the installed Git puts before its own comment lines, byte for byte.
@@ -134,7 +231,7 @@ fn load_config() -> Result<HashMap<String, String>> {
         .collect())
 }
 
-pub fn path(name: &str) -> Result<PathBuf> {
+fn path(name: &str) -> Result<PathBuf> {
     let path = PathBuf::from(
         output(&["rev-parse", "--path-format=absolute", "--git-path", name])?.trim_end(),
     );
@@ -145,6 +242,12 @@ pub fn path(name: &str) -> Result<PathBuf> {
         bail!("Git did not return an absolute path for {name}; DiffNib needs Git 2.31 or newer");
     }
     Ok(path)
+}
+
+/// Where Git looks for a hook. Only the directory goes through Git, which would replace a hook that
+/// is a symlink with the file it points to, and hide that it is one.
+pub fn hook_path(name: &str) -> Result<PathBuf> {
+    Ok(path("hooks")?.join(name))
 }
 
 /// The committer as `commit -s` writes it in a sign-off: `Name <email>`, as the bytes Git writes.

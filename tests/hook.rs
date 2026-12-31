@@ -2441,3 +2441,615 @@ fn uninstall_refuses_git_that_echoes_path_format_absolute() {
         "a refused uninstall should change nothing in the repository"
     );
 }
+
+/// Runs `diffnib setup` with `args`, typing `answers`. A diffnib installed on this computer is kept
+/// off PATH, so only one the test puts in the sandbox can be found.
+fn setup(sandbox: &Sandbox, args: &[&str], answers: &str) -> Output {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(sandbox.bin.clone())
+            .chain(std::env::split_paths(&inherited).filter(|dir| !dir.join("diffnib").exists())),
+    )
+    .expect("join PATH");
+    let mut child = sandbox
+        .command_with_path(DIFFNIB, path.to_str().expect("UTF-8 PATH"))
+        .arg("setup")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run diffnib setup");
+    // Setup may refuse before it reads an answer; its exit status is what the test checks.
+    let _ = child
+        .stdin
+        .take()
+        .expect("setup stdin")
+        .write_all(answers.as_bytes());
+    child.wait_with_output().expect("wait for diffnib setup")
+}
+
+fn assert_ok(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "should succeed:\n{stderr}");
+    stderr
+}
+
+const REPO: &[&str] = &["--repo", "--yes", "--provider", "claude-code"];
+const GLOBAL: &[&str] = &["--global", "--yes", "--provider", "claude-code"];
+
+fn uninstall(sandbox: &Sandbox, args: &[&str]) -> String {
+    assert_ok(
+        &sandbox
+            .command(DIFFNIB)
+            .arg("uninstall")
+            .args(args)
+            .output()
+            .expect("run diffnib uninstall"),
+    )
+}
+
+/// Puts a stand-in Git first on PATH that calls itself 2.50, which has no hooks in configuration.
+fn offer_git_before_2_54(sandbox: &Sandbox) {
+    write_script(
+        &sandbox.bin.join("git"),
+        &format!(
+            "if [ \"$1\" = version ]; then echo 'git version 2.50.1'; exit 0; fi\nexec '{}' \"$@\"\n",
+            real_git().display()
+        ),
+    );
+}
+
+fn has_config_hooks(sandbox: &Sandbox) -> bool {
+    let text = sandbox.git(&["version"]);
+    let mut parts = text.split_whitespace().nth(2).unwrap().split('.');
+    let mut number = || parts.next().unwrap().parse::<u32>().unwrap();
+    (number(), number()) >= (2, 54)
+}
+
+/// A hook of the user's own that leaves a trace, so a test can tell that it still runs.
+fn own_hook(sandbox: &Sandbox, path: &Path) -> String {
+    fs::create_dir_all(path.parent().expect("hook directory")).expect("create hook directory");
+    write_script(
+        path,
+        &format!("echo ran >> '{}'\n", trace(sandbox).display()),
+    );
+    fs::read_to_string(path).expect("read own hook")
+}
+
+fn trace(sandbox: &Sandbox) -> PathBuf {
+    sandbox.path("own-hook-ran")
+}
+
+fn times_own_hook_ran(sandbox: &Sandbox) -> usize {
+    fs::read_to_string(trace(sandbox)).map_or(0, |text| text.lines().count())
+}
+
+/// Stages a file, commits without a message and asserts that DiffNib wrote the subject.
+fn assert_generates(sandbox: &Sandbox, file: &str) {
+    sandbox.stage(file, "new\n");
+    sandbox.assert_committed(&[]);
+    assert_eq!(sandbox.last_subject(), GENERATED);
+}
+
+#[test]
+fn guided_model_picker_saves_the_selected_id_for_each_cli() {
+    for (provider, program, response, expected) in [
+        (
+            "codex",
+            "codex",
+            r#"{"models":[{"slug":"internal","visibility":"hide"},{"slug":"gpt-example","display_name":"Example","visibility":"list"}]}"#,
+            "gpt-example",
+        ),
+        (
+            "claude-code",
+            "claude",
+            r#"{"type":"control_response","response":{"request_id":"diffnib","subtype":"success","response":{"models":[{"value":"default"},{"value":"sonnet","displayName":"Sonnet","resolvedModel":"claude-sonnet-example"}]}}}"#,
+            "sonnet",
+        ),
+        (
+            "grok-build",
+            "grok",
+            "You are logged in.\nDefault model: default\n\nAvailable models:\n  * default (default)\n  - composer-example[fast=false]",
+            "composer-example[fast=false]",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        let input = sandbox.path("catalogue-input");
+        write_script(
+            &sandbox.bin.join(program),
+            &format!(
+                "cat > '{}'\ncat <<'CATALOGUE'\n{response}\nCATALOGUE\n",
+                input.display()
+            ),
+        );
+        sandbox.stage("private.txt", "never send staged text");
+        let args = ["--repo", "--via", "file", "--provider", provider];
+        let stderr = assert_ok(&setup(&sandbox, &args, "99\n1\ny\n"));
+        assert_eq!(
+            sandbox.git(&["config", "--local", "diffnib.model"]).trim(),
+            expected,
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(expected) && !stderr.contains("internal"),
+            "{stderr}"
+        );
+        let input = fs::read_to_string(input).unwrap();
+        if program == "claude" {
+            let control: serde_json::Value = serde_json::from_str(&input).unwrap();
+            assert_eq!(control["request"]["subtype"], "initialize");
+            assert!(!input.contains("never send staged text"));
+        } else {
+            assert!(input.is_empty());
+        }
+    }
+}
+
+#[test]
+fn model_picker_keeps_numbering_across_pages_and_uses_the_selected_page() {
+    let sandbox = Sandbox::new();
+    let lines = (1..=14)
+        .map(|n| format!("  - model-{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    write_script(
+        &sandbox.bin.join("grok"),
+        &format!("cat <<'END'\nAvailable models:\n{lines}\nEND\n"),
+    );
+    let stderr = assert_ok(&setup(
+        &sandbox,
+        &["--repo", "--via", "file", "--provider", "grok-build"],
+        "n\np\nn\n14\ny\n",
+    ));
+    assert!(stderr.contains("14. model-14"), "{stderr}");
+    assert_eq!(
+        sandbox.git(&["config", "--local", "diffnib.model"]).trim(),
+        "model-14"
+    );
+}
+
+#[test]
+fn model_lookup_failure_allows_manual_entry_without_printing_provider_output() {
+    let sandbox = Sandbox::new();
+    write_script(
+        &sandbox.bin.join("grok"),
+        "echo private-output\necho private-error >&2\nexit 1\n",
+    );
+    let stderr = assert_ok(&setup(
+        &sandbox,
+        &["--global", "--provider", "grok-build"],
+        "1\nmanual-model\ny\n",
+    ));
+    assert!(
+        stderr.contains("Could not list models") && !stderr.contains("private-"),
+        "{stderr}"
+    );
+    assert_eq!(
+        sandbox.git(&["config", "--global", "diffnib.model"]).trim(),
+        "manual-model"
+    );
+}
+
+#[test]
+fn setup_remembers_each_provider_and_can_return_to_its_default() {
+    let sandbox = Sandbox::new();
+    let cli = ["--repo", "--via", "file", "--provider", "claude-code"];
+    assert_ok(&setup(
+        &sandbox,
+        &[&cli[..], &["--model", "haiku", "--yes"]].concat(),
+        "",
+    ));
+    let codex = [
+        "--repo",
+        "--via",
+        "file",
+        "--provider",
+        "codex",
+        "--model",
+        "gpt-example",
+        "--yes",
+    ];
+    assert_ok(&setup(&sandbox, &codex, ""));
+    let plan = assert_ok(&setup(&sandbox, &cli, "\ny\n"));
+    assert!(plan.contains("[haiku]"), "{plan}");
+    assert_eq!(
+        sandbox.git(&["config", "--local", "diffnib.model"]).trim(),
+        "haiku"
+    );
+    assert_ok(&setup(&sandbox, &cli, "0\ny\n"));
+    assert!(
+        !sandbox
+            .git(&["config", "--local", "--name-only", "--list"])
+            .lines()
+            .any(|k| k == "diffnib.model")
+    );
+    assert_ok(&setup(&sandbox, &codex, ""));
+    let plan = assert_ok(&setup(&sandbox, &cli, "\nn\n"));
+    assert!(plan.contains("[provider default]"), "{plan}");
+}
+
+#[test]
+fn setup_skips_discovery_for_explicit_models_dry_runs_and_unattended_setup() {
+    let sandbox = Sandbox::new();
+    for (options, answers) in [
+        (&["--model", "opus"][..], "y\n"),
+        (&["--dry-run"][..], "\n"),
+        (&["--yes"][..], ""),
+    ] {
+        let args = [
+            &["--repo", "--via", "file", "--provider", "claude-code"][..],
+            options,
+        ]
+        .concat();
+        assert_ok(&setup(&sandbox, &args, answers));
+        assert!(!sandbox.provider_started(), "{options:?}");
+    }
+}
+
+#[test]
+fn guided_setup_asks_shows_the_plan_and_fills_the_next_commit() {
+    let sandbox = Sandbox::new();
+    // This repository; Claude Code; model; the first place offered, when there is a choice.
+    let place = if has_config_hooks(&sandbox) {
+        "1\n"
+    } else {
+        ""
+    };
+    let stderr = assert_ok(&setup(&sandbox, &[], &format!("1\n{place}1\nhaiku\ny\n")));
+    assert!(
+        stderr.contains("Secrets are not removed"),
+        "the person should be told what is sent:\n{stderr}"
+    );
+    assert_eq!(
+        sandbox.git(&["config", "--local", "diffnib.model"]).trim(),
+        "haiku"
+    );
+    assert!(sandbox.hook_path().exists(), "{stderr}");
+    assert_generates(&sandbox, "new.txt");
+}
+
+#[test]
+fn setup_that_is_declined_cut_short_or_a_dry_run_changes_nothing() {
+    let place = if has_config_hooks(&Sandbox::new()) {
+        "1\n"
+    } else {
+        ""
+    };
+    let declined = format!("1\n{place}1\n\nn\n");
+    let cases: [(&str, &[&str], &str); 4] = [
+        ("declined", &[], &declined),
+        ("input ends", &[], "1\n"),
+        ("repository dry run", &["--repo", "--yes", "--dry-run"], ""),
+        ("global dry run", &["--global", "--yes", "--dry-run"], ""),
+    ];
+    for (name, args, answers) in cases {
+        let sandbox = Sandbox::new();
+        let config = sandbox.config_bytes();
+        setup(&sandbox, args, answers);
+        assert_eq!(sandbox.config_bytes(), config, "{name}: repository config");
+        assert!(!sandbox.repo.join(".git/hooks").exists(), "{name}: hooks");
+        assert_eq!(fs::read(&sandbox.gitconfig).unwrap(), b"", "{name}: global");
+        assert!(!sandbox.home.join(".config").exists(), "{name}: home");
+    }
+}
+
+#[test]
+fn setup_without_answers_needs_a_scope_and_an_api_model() {
+    let sandbox = Sandbox::new();
+    for args in [
+        &["--yes"][..],
+        &["--yes", "--repo", "--provider", "openai"],
+        &["--yes", "--repo", "--model", " "],
+    ] {
+        let output = setup(&sandbox, args, "");
+        assert!(!output.status.success(), "{args:?} should be refused");
+    }
+    assert!(!sandbox.hook_path().exists());
+}
+
+#[test]
+fn setup_works_beside_an_existing_hook_and_uninstall_gives_it_back() {
+    let sandbox = Sandbox::new();
+    let own = own_hook(&sandbox, &sandbox.hook_path());
+    let args = [REPO, &["--via", "file"]].concat();
+    assert_ok(&setup(&sandbox, &args, ""));
+    // A second run refreshes the lines instead of adding them again.
+    assert_ok(&setup(&sandbox, &args, ""));
+
+    assert_generates(&sandbox, "new.txt");
+    assert_eq!(times_own_hook_ran(&sandbox), 1);
+
+    uninstall(&sandbox, &[]);
+    assert_eq!(fs::read_to_string(sandbox.hook_path()).unwrap(), own);
+}
+
+#[test]
+fn setup_leaves_hooks_it_cannot_extend_byte_for_byte() {
+    type Prepare = fn(&Sandbox);
+    let cases: [(&str, Prepare); 3] = [
+        ("another language", |sandbox| {
+            fs::write(sandbox.hook_path(), "#!/usr/bin/env python3\nprint()\n").unwrap();
+            fs::set_permissions(sandbox.hook_path(), fs::Permissions::from_mode(0o755)).unwrap();
+        }),
+        ("turned off", |sandbox| {
+            fs::write(sandbox.hook_path(), "#!/bin/sh\nexit 1\n").unwrap();
+        }),
+        ("a symlink", |sandbox| {
+            let target = sandbox.path("target");
+            write_script(&target, "exit 0\n");
+            symlink(target, sandbox.hook_path()).unwrap();
+        }),
+    ];
+    for (name, prepare) in cases {
+        let sandbox = Sandbox::new();
+        fs::create_dir_all(sandbox.repo.join(".git/hooks")).unwrap();
+        prepare(&sandbox);
+        let before = fs::read(sandbox.hook_path()).unwrap();
+        let config = sandbox.config_bytes();
+        let args = [REPO, &["--via", "file"]].concat();
+        let output = setup(&sandbox, &args, "");
+        assert!(!output.status.success(), "{name}: should be refused");
+        assert_eq!(fs::read(sandbox.hook_path()).unwrap(), before, "{name}");
+        assert_eq!(sandbox.config_bytes(), config, "{name}: config");
+    }
+}
+
+#[test]
+fn install_refuses_a_hook_that_is_a_symlink_even_to_diffnib_own_script() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    let target = sandbox.path("target");
+    fs::rename(sandbox.hook_path(), &target).unwrap();
+    symlink(&target, sandbox.hook_path()).unwrap();
+    assert!(!sandbox.run_install(&[]).status.success());
+    assert!(sandbox.hook_path().is_symlink());
+}
+
+#[test]
+fn committed_hooks_directory_runs_diffnib_only_for_people_who_opted_in() {
+    let sandbox = Sandbox::new();
+    let hook = sandbox.repo.join(".githooks/prepare-commit-msg");
+    own_hook(&sandbox, &hook);
+    sandbox.set_config("core.hooksPath", ".githooks");
+    // The committed lines find diffnib by name.
+    let args = [REPO, &["--via", "file"]].concat();
+    let stderr = assert_ok(&setup(&sandbox, &args, ""));
+    assert!(stderr.contains("not on your PATH"), "{stderr}");
+    symlink(DIFFNIB, sandbox.bin.join("diffnib")).unwrap();
+    let stderr = assert_ok(&setup(&sandbox, &args, ""));
+    assert!(!stderr.contains("not on your PATH"), "{stderr}");
+    let text = fs::read_to_string(&hook).unwrap();
+    assert!(
+        !text.contains(DIFFNIB),
+        "a shared file must not name a path of this computer:\n{text}"
+    );
+    sandbox.git(&["add", ".githooks"]);
+    assert_generates(&sandbox, "new.txt");
+
+    // Uninstall opts this person out and leaves the committed file to everyone else.
+    uninstall(&sandbox, &[]);
+    assert_eq!(fs::read_to_string(&hook).unwrap(), text);
+    fs::remove_file(&sandbox.provider_marker).unwrap();
+    sandbox.stage("other.txt", "other\n");
+    sandbox.commit(&[], true);
+    assert!(
+        !sandbox.provider_started(),
+        "a colleague's diff must not be sent"
+    );
+    assert_eq!(times_own_hook_ran(&sandbox), 2);
+}
+
+#[test]
+fn husky_gets_its_own_script_and_the_generated_directory_is_left_alone() {
+    let sandbox = Sandbox::new();
+    // What Husky 9 sets up: Git runs a generated file, which runs the script beside its directory.
+    let generated = sandbox.repo.join(".husky/_/prepare-commit-msg");
+    fs::create_dir_all(generated.parent().unwrap()).unwrap();
+    write_script(
+        &generated,
+        "s=$(dirname \"$(dirname \"$0\")\")/prepare-commit-msg\n[ ! -f \"$s\" ] && exit 0\nsh -e \"$s\" \"$@\"\n",
+    );
+    let before = fs::read(&generated).unwrap();
+    // Husky's scripts have no shebang.
+    let script = sandbox.repo.join(".husky/prepare-commit-msg");
+    let own = format!("echo ran >> '{}'\n", trace(&sandbox).display());
+    fs::write(&script, &own).unwrap();
+    sandbox.set_config("core.hooksPath", ".husky/_");
+    symlink(DIFFNIB, sandbox.bin.join("diffnib")).unwrap();
+
+    assert_ok(&setup(&sandbox, &[REPO, &["--via", "file"]].concat(), ""));
+    assert_generates(&sandbox, "new.txt");
+    assert_eq!(times_own_hook_ran(&sandbox), 1);
+    assert_eq!(fs::read(&generated).unwrap(), before);
+
+    uninstall(&sandbox, &[]);
+    assert_eq!(fs::read_to_string(&script).unwrap(), own);
+}
+
+#[test]
+fn pre_commit_keeps_its_file_and_diffnib_goes_where_pre_commit_runs_it() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.repo.join(".git/hooks")).unwrap();
+    // pre-commit's own file runs the .legacy hook beside it before the configured hooks.
+    write_script(
+        &sandbox.hook_path(),
+        "# File generated by pre-commit: https://pre-commit.com\n\"$0.legacy\" \"$@\"\n",
+    );
+    let before = fs::read(sandbox.hook_path()).unwrap();
+    assert_ok(&setup(&sandbox, &[REPO, &["--via", "file"]].concat(), ""));
+    assert_eq!(fs::read(sandbox.hook_path()).unwrap(), before);
+    assert_generates(&sandbox, "new.txt");
+
+    uninstall(&sandbox, &[]);
+    assert!(
+        !sandbox
+            .repo
+            .join(".git/hooks/prepare-commit-msg.legacy")
+            .exists()
+    );
+    assert_eq!(fs::read(sandbox.hook_path()).unwrap(), before);
+}
+
+#[test]
+fn lefthook_gets_a_personal_file_and_an_existing_one_is_not_edited() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.repo.join("lefthook.yml"), "pre-commit: {}\n").unwrap();
+    let local = sandbox.repo.join("lefthook-local.yml");
+    let args = [REPO, &["--via", "file"]].concat();
+    let stderr = assert_ok(&setup(&sandbox, &args, ""));
+    assert!(stderr.contains("lefthook install"), "{stderr}");
+    assert!(fs::read_to_string(&local).unwrap().contains(DIFFNIB));
+    uninstall(&sandbox, &[]);
+    assert!(!local.exists());
+
+    fs::write(&local, "commit-msg: {}\n").unwrap();
+    assert!(!setup(&sandbox, &args, "").status.success());
+    assert_eq!(fs::read_to_string(&local).unwrap(), "commit-msg: {}\n");
+}
+
+#[test]
+fn lefthook_placeholder_for_a_missing_source_counts_as_no_source() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("new.txt", "new\n");
+    let file = sandbox.path("message");
+    fs::write(&file, "").unwrap();
+    let output = sandbox
+        .command(DIFFNIB)
+        .args(["hook", file.to_str().unwrap(), "{2}"])
+        .output()
+        .unwrap();
+    assert_ok(&output);
+    assert!(fs::read_to_string(&file).unwrap().starts_with(GENERATED));
+}
+
+#[test]
+fn config_hook_runs_beside_every_kind_of_hooks_directory() {
+    let sandbox = Sandbox::new();
+    if !has_config_hooks(&sandbox) {
+        return;
+    }
+    own_hook(&sandbox, &sandbox.hook_path());
+    own_hook(&sandbox, &sandbox.repo.join(".githooks/prepare-commit-msg"));
+    // An existing hook file is reason enough to choose Git's configuration.
+    let before = fs::read(sandbox.hook_path()).unwrap();
+    assert_ok(&setup(&sandbox, REPO, ""));
+    assert_eq!(fs::read(sandbox.hook_path()).unwrap(), before);
+    assert_generates(&sandbox, "one.txt");
+    sandbox.set_config("core.hooksPath", ".githooks");
+    assert_generates(&sandbox, "two.txt");
+    assert_eq!(times_own_hook_ran(&sandbox), 2);
+
+    uninstall(&sandbox, &[]);
+    fs::remove_file(&sandbox.provider_marker).unwrap();
+    sandbox.stage("three.txt", "three\n");
+    sandbox.commit(&[], true);
+    assert!(!sandbox.provider_started());
+}
+
+#[test]
+fn setup_run_again_keeps_one_hook_in_the_place_chosen() {
+    let sandbox = Sandbox::new();
+    if !has_config_hooks(&sandbox) {
+        return;
+    }
+    let configured = || {
+        let config = String::from_utf8(sandbox.config_bytes()).unwrap();
+        config.contains("command =")
+    };
+    assert_ok(&setup(&sandbox, &[REPO, &["--via", "config"]].concat(), ""));
+    assert_ok(&setup(&sandbox, REPO, ""));
+    assert!(configured() && !sandbox.hook_path().exists());
+    assert_ok(&setup(&sandbox, &[REPO, &["--via", "file"]].concat(), ""));
+    assert!(!configured() && sandbox.hook_path().exists());
+}
+
+/// Global setup must reach a repository, keep that repository's own hooks, and be undone fully.
+fn assert_global_setup_round_trip(sandbox: &Sandbox) {
+    own_hook(sandbox, &sandbox.hook_path());
+    own_hook(sandbox, &sandbox.repo.join(".git/hooks/pre-commit"));
+    assert_ok(&setup(sandbox, GLOBAL, ""));
+    let config = sandbox.config_bytes();
+    assert_generates(sandbox, "one.txt");
+    assert_eq!(times_own_hook_ran(sandbox), 2, "both of the user's hooks");
+    assert_eq!(
+        sandbox.config_bytes(),
+        config,
+        "nothing is saved per repository"
+    );
+
+    // One repository can be left out.
+    fs::remove_file(&sandbox.provider_marker).unwrap();
+    sandbox.set_config("diffnib.enabled", "false");
+    sandbox.stage("two.txt", "two\n");
+    sandbox.commit(&[], true);
+    assert!(!sandbox.provider_started(), "opted out");
+    sandbox.git(&["config", "--unset", "diffnib.enabled"]);
+
+    uninstall(sandbox, &["--global"]);
+    sandbox.commit(&[], true);
+    assert!(!sandbox.provider_started(), "uninstalled");
+    let left = fs::read_to_string(&sandbox.gitconfig).unwrap();
+    assert!(
+        !left.contains("hook") && !left.contains("enabled"),
+        "global Git configuration should hold only the provider:\n{left}"
+    );
+}
+
+#[test]
+fn global_setup_through_git_configuration() {
+    let sandbox = Sandbox::new();
+    if has_config_hooks(&sandbox) {
+        assert_global_setup_round_trip(&sandbox);
+        assert!(!sandbox.home.join(".config/diffnib").exists());
+    }
+}
+
+#[test]
+fn global_setup_on_older_git_keeps_each_repository_own_hooks() {
+    let sandbox = Sandbox::new();
+    offer_git_before_2_54(&sandbox);
+    assert_global_setup_round_trip(&sandbox);
+}
+
+#[test]
+fn older_git_global_setup_joins_the_directory_already_configured() {
+    let sandbox = Sandbox::new();
+    offer_git_before_2_54(&sandbox);
+    let directory = sandbox.home.join("my-hooks");
+    let own = own_hook(&sandbox, &directory.join("prepare-commit-msg"));
+    sandbox.set_global_config("core.hooksPath", "~/my-hooks");
+    // One repository cannot have the shared file to itself.
+    assert!(!setup(&sandbox, REPO, "").status.success());
+    assert_ok(&setup(&sandbox, GLOBAL, ""));
+    assert_generates(&sandbox, "one.txt");
+    assert_eq!(times_own_hook_ran(&sandbox), 1);
+
+    uninstall(&sandbox, &["--global"]);
+    let hook = directory.join("prepare-commit-msg");
+    assert_eq!(fs::read_to_string(hook).unwrap(), own);
+    let path = sandbox.git(&["config", "--global", "core.hooksPath"]);
+    assert_eq!(path.trim(), "~/my-hooks");
+}
+
+#[test]
+fn a_moved_binary_never_stops_a_commit() {
+    for via in ["file", "config"] {
+        let sandbox = Sandbox::new();
+        if via == "config" && !has_config_hooks(&sandbox) {
+            continue;
+        }
+        let binary = sandbox.path("moved-diffnib");
+        fs::copy(DIFFNIB, &binary).unwrap();
+        let output = sandbox
+            .command(&binary)
+            .args(["setup", "--repo", "--yes", "--via", via])
+            .output()
+            .unwrap();
+        assert_ok(&output);
+        fs::remove_file(&binary).unwrap();
+        sandbox.stage("new.txt", "new\n");
+        sandbox.git(&["commit", "-q", "-m", "Mine"]);
+        assert_eq!(sandbox.last_subject(), "Mine", "{via}");
+    }
+}

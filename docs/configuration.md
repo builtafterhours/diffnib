@@ -6,7 +6,8 @@ DiffNib uses Git config for provider selection and repo rules, and the OS
 credential store for saved API keys. This guide covers repository-local and
 global setup without changing how you stage or review commits.
 
-- [Installation and global hooks](#install)
+- [Installation](#install)
+- [Guided setup](#guided-setup)
 - [Providers and authentication](#providers)
 - [Saved API keys](#save-an-api-key-once)
 - [Claude Code models](#claude-code) and [Codex CLI models](#codex-cli)
@@ -31,8 +32,8 @@ Each [release](https://github.com/builtafterhours/diffnib/releases) has binaries
 | Windows x86_64 | `diffnib-<version>-x86_64-pc-windows-gnu.zip` (or `.tar.gz`) |
 
 `install.sh` picks the right archive, verifies it against the release's
-`SHA256SUMS`, and installs it. It uses the GitHub CLI when signed in (required
-while the repository is private) and otherwise curl or wget:
+`SHA256SUMS`, and installs it. It uses the GitHub CLI when signed in and
+otherwise curl or wget:
 
 ```sh
 sh install.sh                          # latest release into ~/.local/bin
@@ -56,91 +57,128 @@ source instead.
 cargo install --path /path/to/diffnib --locked
 ```
 
-### Enable The Hook
+## Guided Setup
 
 ```sh
 cd /path/to/your/repo
-diffnib install --provider claude-code
-git add src/main.rs
-git commit
+diffnib setup
 ```
 
-The hook records the installed executable's absolute path. Re-run `diffnib install`
-if you move or reinstall the executable to a different location. Installation
-respects `core.hooksPath`, including shared directories: the script can be shared,
-but provider settings are written to the current repository's local Git config.
-Existing unrelated hooks and symlinks are never overwritten. Integrate manually
-with an existing hook by calling `diffnib hook "$@"` from it.
+Setup asks whether to cover this repository or all of them, which provider and
+model to use, and, where there is a choice, where the hook should go. It then
+lists every change and makes none until you answer yes. Running it again updates
+what is there, which is also how to change provider or repair the hook after
+moving the `diffnib` executable.
 
-### Global Command, Per-Repository Hooks
-
-`install.sh` (or `cargo install`) installs the command once, into `~/.local/bin` (or `~/.cargo/bin`). Ensure
-that directory is on your `PATH`. This alone does **not** activate hooks anywhere.
-Run `diffnib install` inside each repository you want to opt in. This is the
-recommended approach when repositories have different privacy requirements or
-already use hook managers.
-
-### One Shared Hook For All Repositories
-
-This enables the hook for existing and future repositories that do not override
-`core.hooksPath` locally. It opts those repositories into sending staged patches
-to your configured provider on ordinary commits.
-
-First inspect any existing hook-directory settings:
+To skip the questions, give the answers as options:
 
 ```sh
-git config --show-origin --get-all core.hooksPath
+diffnib setup --repo --yes --provider claude-code --model haiku
+diffnib setup --global --yes --provider anthropic --model claude-haiku-5-5
+diffnib setup --repo --yes --dry-run      # Show the changes only.
 ```
 
-No output means there is no configured override. Record any existing global value
-before proceeding. A shared hooks directory replaces normal per-repository
-`.git/hooks` lookup for **all hooks**, not just DiffNib's hook. Existing hooks and
-hook managers are not automatically chained. Do not replace their configuration
-without arranging to preserve their behavior.
+### Choosing a model
 
-After installing the command globally, choose global defaults and a shared path:
+Run `diffnib setup` again to change models. For example, `diffnib setup --repo
+--provider codex` goes straight to Codex for this repository. Pick a number,
+type a model ID, or press Enter to accept the suggestion in brackets. Use
+`n` and `p` for more pages. Where available, `0` removes the model at this
+scope. Check the displayed fallback because a global setting can still apply.
+
+| Provider | Where the list comes from |
+| --- | --- |
+| Claude Code | The installed CLI's initialisation response, including aliases such as `haiku` |
+| Codex | Visible entries from `codex debug models`, which can include bundled models |
+| Grok Build CLI | IDs reported by `grok models` |
+| Grok Build API and `cursor` | [Cloud Agents models and variants](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints#list-models), excluding variants that require Max Mode |
+| Anthropic API | [Models available to your API key](https://platform.claude.com/docs/en/api/models/list) |
+| OpenAI API | [Organisation model list](https://developers.openai.com/api/reference/resources/models/methods/list), filtering out common non-text models by name |
+
+Setup requests the list before showing the plan. It sends no diff, history or
+generation prompt. For API providers it uses the environment key or saved key.
+If neither exists you can enter one at a hidden prompt. Setup uses it immediately
+for the lookup and saves it only after a successful lookup and your approval.
+If you decline, you can still type a model ID and use `diffnib auth login` later.
+
+A listed model may still require additional access or be incompatible with the
+generation endpoint. CLI versions can differ. If a lookup fails or times out
+after eight seconds, type the model ID manually. `--model`, `--dry-run` and
+`--yes` skip discovery. Commits never request a model list.
+
+### One Repository
+
+Setup finds what the repository uses for its hooks:
+
+| The repository uses | The hook file DiffNib can use |
+| --- | --- |
+| `.git/hooks` | `.git/hooks/prepare-commit-msg` |
+| `core.hooksPath`, such as `.githooks` | `prepare-commit-msg` in that directory |
+| Husky | `.husky/prepare-commit-msg` |
+| pre-commit, with its own `prepare-commit-msg` hook | `prepare-commit-msg.legacy`, which pre-commit runs first and keeps when it is installed again |
+| Lefthook | a new `lefthook-local.yml`; run `lefthook install` afterwards |
+
+An existing shell hook keeps all its lines. DiffNib adds its own between
+`# >>> diffnib >>>` and `# <<< diffnib <<<`, near the top so that an early `exit`
+does not skip them. Setup refuses, and changes nothing, when the hook is written
+in another language, is a symlink, or is not executable, and when
+`lefthook-local.yml` already exists.
+
+With Git 2.54 or newer there is a second way, `--via config`: a hook in this
+clone's own Git configuration (`hook.diffnib.command`). Git runs it as well as
+the repository's hooks, whatever manages them, and no hook file changes. Setup
+recommends it when a hook file already exists or is shared with other people. A
+program that brings its own older Git, as some Git GUIs do, ignores it; choose
+`--via file` for those.
+
+**Files you share.** A hook file that is committed with the repository never
+holds a path from your computer. Its lines do nothing unless `diffnib.enabled` is
+true in the Git configuration of the person committing, so nobody's changes are
+sent to a provider because you committed the file. Setup turns it on for you;
+other people run `diffnib setup` themselves. These lines find `diffnib` on `PATH`.
+
+If the repository has a `.githooks` directory that Git is not using, setup says so
+and leaves it off: turning it on would run all of its hooks.
+
+### All Repositories
+
+`diffnib setup --global` covers the repositories you have and those you clone
+later. It opts all of them into sending staged patches to your provider.
+
+- **Git 2.54 or newer:** the hook goes in your global Git configuration. Every
+  repository keeps its own hooks, and `core.hooksPath` does not change.
+- **Older Git:** if you already have a global `core.hooksPath`, DiffNib joins the
+  hook there. Otherwise it creates `~/.config/diffnib/hooks` (under
+  `XDG_CONFIG_HOME` if that is set) and points `core.hooksPath` at it. Git then stops looking in each
+  repository's `.git/hooks`, so the directory has a small script for each hook that
+  passes it on. The exception is `push-to-checkout`, because having that hook at
+  all changes how Git handles a push. A repository with its own `core.hooksPath`,
+  as Husky sets, does not use the directory: run `diffnib setup --repo` there.
+
+A repository's own `diffnib.*` settings win over the global ones. To leave one
+repository out:
 
 ```sh
-git config --global diffnib.provider claude-code
-git config --global diffnib.model sonnet
-git config --global core.hooksPath "$HOME/.config/diffnib/hooks"
-
-# Run once from an existing non-bare repository, without provider/model flags.
-cd /path/to/any/repo
-diffnib install
+git config diffnib.enabled false
 ```
 
-`diffnib install` creates the directory and shared hook. Without flags, it does
-not write local provider/model settings, so global defaults can apply. Existing
-local DiffNib settings still override global settings. Repositories with a local
-`core.hooksPath` continue to use their own hook directory.
-
-To opt one repository out while retaining its normal local hooks:
+### Undo
 
 ```sh
-cd /path/to/repo
-git config --local core.hooksPath .git/hooks
+diffnib uninstall             # This repository.
+diffnib uninstall --global    # The setup for all repositories.
 ```
 
-This assumes that repository uses the standard `.git/hooks` location, not a
-linked worktree or a hook manager. Restore its previous local path if different.
-For a single commit, use `DIFFNIB_SKIP=1 git commit` instead.
+Both keep your provider and model settings and saved keys, and leave other hooks
+as they were. If DiffNib's lines are committed in a shared hook file, uninstall
+opts you out and leaves the file for the others.
 
-To undo the shared setup, run `diffnib uninstall` from a repository currently
-using the shared directory **before** changing `core.hooksPath`. This removes
-DiffNib's shared hook for everyone using it. Then restore the previous global
-path, or unset it if there was none:
+### Install Without Questions Or Merging
 
-```sh
-diffnib uninstall
-git config --global --unset-all core.hooksPath
-# If you had a previous global value, restore it instead:
-# git config --global core.hooksPath '/previous/hook/directory'
-```
-
-`--unset-all` exits nonzero when the setting is already absent. Global DiffNib
-defaults remain unless you explicitly remove them. Do not run `diffnib uninstall`
-to opt out just one repository when it uses the shared path.
+`diffnib install` writes the hook to the directory Git uses and saves `--provider`
+and `--model` in the repository's Git configuration. It refuses to touch any hook
+or symlink that is already there. To call DiffNib from a hook you maintain
+yourself, add `diffnib hook "$@"` to it.
 
 ## Providers
 
@@ -292,6 +330,11 @@ diffnib auth login --provider grok-build-api
 diffnib install --provider grok-build-api --model 'composer-2.5[fast=false]'
 ```
 
+In guided setup, the Cloud Agents list shows Standard and Fast separately when
+the provider advertises these variants. For example, choosing Standard for
+Composer 2.5 saves `composer-2.5[fast=false]`. A bare model ID leaves the
+variant up to the provider.
+
 The CLI runs `grok -p` in a temporary directory and receives the prompt on
 stdin. DiffNib passes the model string unchanged; check that your CLI version
 supports the requested variant. The API sends `fast=false` as a model parameter.
@@ -366,6 +409,8 @@ your user defaults.
 | --- | --- | --- |
 | `diffnib.provider` | `claude-code` | `claude-code`, `anthropic`, `codex`, `openai`, `grok-build`, `grok-build-api`, `cursor` |
 | `diffnib.model` | Unset | One model alias/ID appropriate for the selected provider |
+| `diffnib.<provider>.lastModel` | Unset | Last model chosen in setup at this scope. The `cursor` alias shares the `grok-build-api` preference. |
+| `diffnib.enabled` | Unset | `false` turns the hook off here; `true` also turns on the lines in a hook file you share ([guided setup](#guided-setup)) |
 | `diffnib.timeoutSeconds` | `120` | Integer from `1` to `3600` |
 | `diffnib.maxDiffBytes` | `100000` | Positive integer; byte budget for staged diff context; larger diffs are abbreviated |
 | `diffnib.recentCommits` | `10` | `0` to `50` non-merge commit messages; `0` disables history |
@@ -378,9 +423,10 @@ your user defaults.
 | `diffnib.ticketRequired` | `false` | `true` or `false` |
 | `diffnib.ticketFormat` | `{ticket}: {subject}` | One-line format with each placeholder exactly once |
 
-There is currently **one shared model setting**, not separate per-provider model
-profiles. When changing providers, change the model at the same scope too.
-A one-off `--provider` alone still uses any saved `diffnib.model`.
+Interactive setup offers the last choice for a provider when you switch back to it.
+Generation uses the active `diffnib.model` setting. When changing providers by
+hand, change the model at the same scope too. A one-off `--provider` alone
+still uses any saved `diffnib.model`.
 
 ```sh
 # Inspect effective settings and where each value comes from.
