@@ -41,6 +41,7 @@ cd /path/to/your/repo
 diffnib setup
 
 git add .
+diffnib preview
 git commit
 ```
 
@@ -59,7 +60,7 @@ charge for requests; the benchmarks below use the Anthropic API with
 `claude-haiku-5-5`.
 
 Use `git commit` **without `-m`**: explicit messages are preserved, not replaced.
-To preview without committing, run `diffnib generate`. To skip once, use
+To skip once, use
 `DIFFNIB_SKIP=1 git commit`. On generation errors, the hook leaves the original
 message untouched so you can write it yourself.
 Large staged diffs are automatically abbreviated, with changed-file activity
@@ -70,6 +71,17 @@ Setting DiffNib up opts that repository, or all of them if you choose so, into s
 commit message examples to your selected provider. Secrets are not redacted.
 See [privacy and execution](docs/configuration.md#privacy-and-execution) before
 enabling it on sensitive repositories.
+
+## Try it without a hook
+
+Stage a change with `git add <file>`, then run **`diffnib preview`**. It shows
+the staged totals, provider, model, ticket and message rules locally. You can
+do this before signing in. To [inspect the exact prompt](docs/configuration.md#local-preview),
+run `diffnib preview --prompt` in a private terminal. It can show secrets.
+
+When you're happy with the inputs, `diffnib generate` sends them to your
+provider and prints a draft without committing. If you already use the Codex
+CLI, try `diffnib generate --provider codex` with your existing login.
 
 ## Benchmarks
 

@@ -30,7 +30,7 @@ fn mask_tickets(pattern: &Regex, text: &str, builtin: bool, selected: Option<&st
 }
 
 pub struct Rules {
-    recent_commits: usize,
+    examples: Vec<String>,
     style: String,
     max_subject_length: usize,
     body: String,
@@ -143,7 +143,7 @@ impl Rules {
             bail!("unknown placeholder in diffnib.ticketFormat");
         }
         let rules = Self {
-            recent_commits,
+            examples: git::recent_messages(recent_commits)?,
             style,
             max_subject_length,
             body,
@@ -176,12 +176,34 @@ impl Rules {
         Ok(budget)
     }
 
+    pub fn summary(&self) -> Result<String> {
+        let ticket = self.ticket.as_deref().unwrap_or("none");
+        let custom = if self.instructions.is_empty() {
+            ""
+        } else {
+            ", plus custom instructions"
+        };
+        Ok(format!(
+            "History     {} recent commit{}\n\
+             Rules       style={}, body={}{custom}\n\
+             Ticket      {ticket}\n\
+             Subject     {} characters available out of {}",
+            self.examples.len(),
+            if self.examples.len() == 1 { "" } else { "s" },
+            self.style,
+            self.body,
+            self.subject_budget()?,
+            self.max_subject_length
+        ))
+    }
+
     pub fn prompt(&self, diff: &git::StagedDiff) -> Result<String> {
-        let examples: Vec<String> = git::recent_messages(self.recent_commits)?
-            .into_iter()
+        let examples: Vec<String> = self
+            .examples
+            .iter()
             .map(|message| {
                 let selected = self.ticket.as_deref();
-                let masked = mask_tickets(&self.standard_ticket_pattern, &message, true, selected);
+                let masked = mask_tickets(&self.standard_ticket_pattern, message, true, selected);
                 mask_tickets(
                     &self.ticket_pattern,
                     &masked,
