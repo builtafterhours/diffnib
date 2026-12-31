@@ -176,14 +176,14 @@ pub struct StagedDiff {
     pub truncated: bool,
 }
 
-fn patch(exclude_generated: bool) -> Result<String> {
+fn diff_args(format: &str) -> Vec<&str> {
     // Disable external diff programs and text conversion drivers from repository config.
     // diff.relative would hide files above the current directory and shorten paths, so the
     // whole staged change is read with -c. --no-relative would be refused by Git versions that
     // predate it; an unknown -c setting is ignored, and -c wins over config files and environment.
     // --ignore-submodules=none does the same for diff.ignoreSubmodules and submodule ignore settings,
     // which would otherwise hide a staged submodule update that git commit still records.
-    let mut args = vec![
+    vec![
         "-c",
         "diff.relative=false",
         "diff",
@@ -193,9 +193,17 @@ fn patch(exclude_generated: bool) -> Result<String> {
         "--no-textconv",
         "--no-color",
         "--no-renames",
-        "--unified=3",
+        format,
         "--",
-    ];
+    ]
+}
+
+pub fn staged_stat() -> Result<String> {
+    output_lossy(&diff_args("--shortstat"))
+}
+
+fn patch(exclude_generated: bool) -> Result<String> {
+    let mut args = diff_args("--unified=3");
     if exclude_generated {
         args.extend([
             ":(top)",
@@ -233,9 +241,14 @@ fn prefix(text: &str, budget: usize) -> &str {
 
 pub fn staged_diff(limit: usize) -> Result<StagedDiff> {
     // The budget counts the decoded text, which is what is sent.
-    let diff = patch(false)?;
+    let diff = patch(false).or_else(|error| {
+        // Outside a repository Git treats diff as --no-index and prints its entire usage.
+        // Only probe on failure so an ordinary commit needs no extra Git process.
+        run(&["rev-parse", "--git-dir"]).context("run DiffNib inside a Git repository")?;
+        Err(error)
+    })?;
     if diff.trim().is_empty() {
-        bail!("no staged changes");
+        bail!("no staged changes. Use `git add <file>` to stage a change, then try again");
     }
     if diff.len() <= limit {
         return Ok(StagedDiff {
@@ -243,20 +256,7 @@ pub fn staged_diff(limit: usize) -> Result<StagedDiff> {
             truncated: false,
         });
     }
-    // Same override as patch(), so the summary names every file, not only those below here.
-    let summary = output_lossy(&[
-        "-c",
-        "diff.relative=false",
-        "diff",
-        "--cached",
-        "--ignore-submodules=none",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--no-renames",
-        "--numstat",
-        "--",
-    ])?;
+    let summary = output_lossy(&diff_args("--numstat"))?;
     let summary = format!("Changed files (added/deleted line counts):\n{summary}");
     let mut text = prefix(&summary, limit / 3).to_owned();
     let mut has_context = text.lines().count() > 1;

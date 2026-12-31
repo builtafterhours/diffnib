@@ -45,6 +45,7 @@ cd /path/to/your/repo
 diffnib install --provider anthropic --model claude-haiku-5-5
 
 git add .
+diffnib preview
 git commit
 ```
 
@@ -55,7 +56,7 @@ your Git editor to complete the commit. DiffNib does not stage files or create a
 commit itself.
 
 Use `git commit` **without `-m`**: explicit messages are preserved, not replaced.
-To preview without committing, run `diffnib generate`. To skip once, use
+To skip once, use
 `DIFFNIB_SKIP=1 git commit`. On generation errors, the hook leaves the original
 message untouched so you can write it yourself.
 Large staged diffs are automatically abbreviated, with changed-file activity
@@ -66,6 +67,17 @@ Installing opts that repository into sending staged patch contents and recent
 commit message examples to your selected provider. Secrets are not redacted.
 See [privacy and execution](docs/configuration.md#privacy-and-execution) before
 enabling it on sensitive repositories.
+
+## Try it without a hook
+
+Stage a change with `git add <file>`, then run **`diffnib preview`**. It shows
+the staged totals, provider, model, ticket and message rules locally. You can
+do this before signing in. To [inspect the exact prompt](docs/configuration.md#local-preview),
+run `diffnib preview --prompt` in a private terminal. It can show secrets.
+
+When you're happy with the inputs, `diffnib generate` sends them to your
+provider and prints a draft without committing. If you already use the Codex
+CLI, try `diffnib generate --provider codex` with your existing login.
 
 ## Benchmarks
 

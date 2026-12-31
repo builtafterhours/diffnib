@@ -12,6 +12,7 @@ global setup without changing how you stage or review commits.
 - [Claude Code models](#claude-code) and [Codex CLI models](#codex-cli)
 - [All configuration settings](#configuration)
 - [Commit style and tickets](#commit-style-and-tickets)
+- [Local preview](#local-preview)
 - [Privacy and execution](#privacy-and-execution)
 - [Development](#development)
 
@@ -339,10 +340,11 @@ GUI clients with credential-store access. If using an environment override, it
 must be available to the process running Git; exporting it only in a terminal
 does not configure other apps.
 
-`install --provider` and `--model` save local Git settings. `generate` flags only
-override the current invocation. A saved model is retained when changing provider;
-set a compatible model or unset it. API keys are read from environment overrides
-or OS credential storage, never stored in Git config. Do not commit credentials.
+`install --provider` and `--model` save local Git settings. Flags on `preview`
+and `generate` only override the current invocation. When changing provider, choose a
+compatible model or unset the saved one. API keys are read from environment
+overrides or OS credential storage, never stored in Git config. Do not commit
+credentials.
 
 OpenAI uses the Responses API with `store: false`; Anthropic uses the Messages API.
 Cursor uses the public-beta Cloud Agents API v1: it creates a **no-repository**
@@ -355,9 +357,9 @@ agents and prompts remain subject to Cursor's retention policy after archival.
 
 ## Configuration
 
-DiffNib uses Git configuration, not a separate config file. For each key, the
-effective order is: `generate` flags (provider/model only), Git's effective config
-(normally local settings override global settings), then DiffNib's defaults.
+DiffNib uses Git configuration. The provider and model flags on `preview`
+and `generate` take precedence over Git settings. Local settings normally
+override global settings. DiffNib uses its defaults for any unset values.
 `git -c diffnib.KEY=VALUE commit` can override a setting for that Git invocation.
 `--local` commands run inside the target repository; `--global` commands affect
 your user defaults.
@@ -619,6 +621,31 @@ Violations fail generation: `generate` returns nonzero, while the hook preserves
 the original editor buffer and allows you to write the message yourself. DiffNib
 does not validate hand-written messages or block commits. Use a separate
 `commit-msg` validator or CI check for mandatory ticket and commit-policy enforcement.
+
+## Local preview
+
+Run these commands inside a repository with changes staged. Neither command
+installs a hook, reads API keys or contacts a provider.
+
+```sh
+diffnib preview             # Show a summary without printing file names or contents.
+diffnib preview --prompt    # Print the exact prompt. Treat the output as sensitive.
+```
+
+The summary shows the provider and model, Git's staged totals, how much patch
+text fits, and how many recent messages will be used as examples. It also
+shows the message rules, the ticket DiffNib will insert locally and the
+subject length left once that ticket and its formatting are accounted for.
+It flags a missing required model. It cannot verify login or model access.
+
+`--prompt` prints just the prompt to standard output, including any custom
+instructions, the masked examples and the staged diff as JSON data. Large
+diffs use the [same abbreviation](#large-staged-diffs) as generation.
+Avoid shared terminals and CI logs. The prompt can contain unredacted secrets.
+
+Run `diffnib generate` to send the inputs and print a draft. Both commands
+read the current index and settings afresh. Repeat any one-off flags, such
+as `--provider codex`, and preview again if you change what is staged.
 
 ## Privacy And Execution
 

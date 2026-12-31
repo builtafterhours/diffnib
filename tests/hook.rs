@@ -1466,6 +1466,133 @@ fn assert_ticket_rejected(output: &Output, reply: &str) {
 }
 
 #[test]
+fn preview_summarises_effective_settings_without_disclosing_contents_or_sending() {
+    let sandbox = Sandbox::new();
+    sandbox.git(&["checkout", "-q", "-b", "fix/PROJ-17"]);
+    sandbox.commit_raw_message(b"Private example\n");
+    sandbox.set_global_config("diffnib.provider", "codex");
+    sandbox.set_config("diffnib.provider", "claude-code");
+    sandbox.set_config("diffnib.model", "sonnet");
+    sandbox.set_config("diffnib.rules", "Private rule");
+    sandbox.set_config("diffnib.style", "plain");
+    sandbox.stage("private.txt", "Private change\n");
+    let config = sandbox.config_bytes();
+    let output = sandbox.command(DIFFNIB).arg("preview").output().unwrap();
+    let summary = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    for expected in [
+        "claude-code",
+        "sonnet",
+        "1 file changed",
+        "custom instructions",
+        "full",
+        "2 recent",
+        "plain",
+        "PROJ-17",
+        "63 characters",
+        "--prompt",
+    ] {
+        assert!(
+            summary.contains(expected),
+            "missing {expected:?} in {summary}"
+        );
+    }
+    for private in [
+        "private.txt",
+        "Private change",
+        "Private example",
+        "Private rule",
+    ] {
+        assert!(!summary.contains(private) && !stderr.contains(private));
+    }
+    assert!(!sandbox.provider_started());
+    assert!(!sandbox.hook_path().exists());
+    assert_eq!(sandbox.config_bytes(), config);
+}
+
+#[test]
+fn preview_flags_override_saved_settings_without_requiring_credentials() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("a.txt", "change\n");
+    sandbox.set_config("diffnib.provider", "codex");
+    sandbox.set_config("diffnib.recentCommits", "0");
+    let config = sandbox.config_bytes();
+    for model in [None, Some("example-model")] {
+        let mut command = sandbox.command(DIFFNIB);
+        command.args(["preview", "--provider", "openai"]);
+        if let Some(id) = model {
+            command.args(["--model", id]);
+        }
+        let output = command
+            .env("OPENAI_API_KEY", "invalid key")
+            .output()
+            .unwrap();
+        let summary = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(summary.contains("openai") && summary.contains("0 recent"));
+        assert!(summary.contains(model.unwrap_or("--model")));
+        assert!(!summary.contains("invalid key"));
+    }
+    assert_eq!(sandbox.config_bytes(), config);
+}
+
+#[test]
+fn preview_prompt_matches_generation_even_when_abbreviated() {
+    for limit in ["100000", "600"] {
+        let sandbox = Sandbox::new();
+        sandbox.set_config("diffnib.maxDiffBytes", limit);
+        sandbox.commit_raw_message(b"PROJ-98: Example\n");
+        sandbox.stage("file.txt", "staged line\n".repeat(200));
+        fs::write(sandbox.repo.join("file.txt"), "unstaged edit\n").unwrap();
+        let output = sandbox
+            .command(DIFFNIB)
+            .args(["preview", "--prompt"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!sandbox.provider_started());
+        let prompt = String::from_utf8(output.stdout).unwrap();
+        assert!(prompt.contains("staged line") && !prompt.contains("unstaged edit"));
+        assert!(prompt.contains("[ticket]: Example") && !prompt.contains("PROJ-98"));
+        printed_message(&sandbox.generate());
+        assert_eq!(prompt, sandbox.provider_prompt());
+        assert_eq!(
+            sandbox.prompt_context()["staged_diff_truncated"],
+            limit == "600"
+        );
+    }
+}
+
+#[test]
+fn generate_explains_how_to_get_started_without_a_repository_or_staged_changes() {
+    let sandbox = Sandbox::new();
+    let outside = sandbox.generate_from(&sandbox.home);
+    let stderr = String::from_utf8_lossy(&outside.stderr);
+    assert!(!outside.status.success());
+    assert!(
+        stderr.contains("inside a Git") && !stderr.contains("--no-index"),
+        "{stderr}"
+    );
+    let empty = sandbox.generate();
+    let stderr = String::from_utf8_lossy(&empty.stderr);
+    assert!(!empty.status.success());
+    assert!(
+        stderr.contains("no staged changes") && stderr.contains("git add"),
+        "{stderr}"
+    );
+    assert!(!sandbox.provider_started());
+}
+
+#[test]
 fn standard_names_in_generated_text_are_not_tickets() {
     let sandbox = Sandbox::new();
     sandbox.stage("a.txt", "change\n");

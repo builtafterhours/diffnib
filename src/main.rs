@@ -5,8 +5,8 @@ mod provider;
 mod rules;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
-use std::{path::PathBuf, time::Duration};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::{io::Write, path::PathBuf, time::Duration};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Provider {
@@ -39,10 +39,29 @@ impl Provider {
 }
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(
+    version,
+    about,
+    after_help = "Try it in a Git repository
+  git add <file>       Stage the changes you want to describe
+  diffnib preview      Check the inputs locally
+  diffnib generate     Send them to your provider and print a draft
+
+After `diffnib install`, run `git commit` without -m to review the draft."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Args)]
+struct GenerationOptions {
+    /// Use this provider once (default from Git config, then claude-code).
+    #[arg(long, value_enum)]
+    provider: Option<Provider>,
+    /// Override the saved model once. Required for Anthropic and OpenAI if unset.
+    #[arg(long)]
+    model: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -52,17 +71,25 @@ enum Command {
         #[command(subcommand)]
         command: auth::AuthCommand,
     },
-    /// Print a message for the staged changes without committing anything.
-    Generate {
-        #[arg(long, value_enum)]
-        provider: Option<Provider>,
+    /// Inspect staged changes and settings locally without contacting a provider.
+    Preview {
+        #[command(flatten)]
+        options: GenerationOptions,
+        /// Print the exact prompt instead of a summary. It may contain secrets.
         #[arg(long)]
-        model: Option<String>,
+        prompt: bool,
+    },
+    /// Send staged changes to the provider and print a draft without committing.
+    Generate {
+        #[command(flatten)]
+        options: GenerationOptions,
     },
     /// Install a repository-local prepare-commit-msg hook.
     Install {
+        /// Save this provider in the repository's Git config.
         #[arg(long, value_enum)]
         provider: Option<Provider>,
+        /// Save this model locally. Omitting it keeps any existing model setting.
         #[arg(long)]
         model: Option<String>,
     },
@@ -118,9 +145,51 @@ impl Settings {
     }
 }
 
+fn inputs(settings: &Settings) -> Result<(git::StagedDiff, rules::Rules)> {
+    Ok((
+        git::staged_diff(settings.max_diff_bytes)?,
+        rules::Rules::load()?,
+    ))
+}
+
+fn preview(settings: &Settings, prompt: bool) -> Result<()> {
+    let (diff, rules) = inputs(settings)?;
+    if prompt {
+        // Keep stdout byte-for-byte identical to the provider input, without a final newline.
+        std::io::stdout().write_all(rules.prompt(&diff)?.as_bytes())?;
+        return Ok(());
+    }
+    let model = match &settings.model {
+        Some(model) => model.escape_debug().to_string(),
+        None if settings.provider.needs_model() => {
+            "required for generation (pass --model <id>)".into()
+        }
+        None => "provider default".into(),
+    };
+    let coverage = if diff.truncated {
+        "abbreviated"
+    } else {
+        "full"
+    };
+    writeln!(
+        std::io::stdout(),
+        "Local preview · nothing sent\n\n\
+         Provider    {}\n\
+         Model       {model}\n\
+         Staged      {}\n\
+         Patch       {} bytes ({coverage})\n\
+         {}\n\n\
+         Use `diffnib preview --prompt` to inspect the exact text. It may contain secrets.",
+        settings.provider.name(),
+        git::staged_stat()?.trim(),
+        diff.text.len(),
+        rules.summary()?
+    )?;
+    Ok(())
+}
+
 async fn generate(settings: &Settings) -> Result<String> {
-    let diff = git::staged_diff(settings.max_diff_bytes)?;
-    let rules = rules::Rules::load()?;
+    let (diff, rules) = inputs(settings)?;
     let prompt = rules.prompt(&diff)?;
     let text = provider::generate(settings, &prompt).await?;
     let message = text.trim();
@@ -155,8 +224,14 @@ async fn main() -> std::process::ExitCode {
 async fn run(command: Command) -> Result<()> {
     match command {
         Command::Auth { command } => auth::run(command)?,
-        Command::Generate { provider, model } => {
-            print!("{}", generate(&Settings::load(provider, model)?).await?);
+        Command::Preview { options, prompt } => {
+            preview(&Settings::load(options.provider, options.model)?, prompt)?;
+        }
+        Command::Generate { options } => {
+            print!(
+                "{}",
+                generate(&Settings::load(options.provider, options.model)?).await?
+            );
         }
         Command::Install { provider, model } => hook::install(provider, model.as_deref())?,
         Command::Uninstall => hook::uninstall()?,
