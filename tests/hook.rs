@@ -2533,6 +2533,161 @@ fn assert_generates(sandbox: &Sandbox, file: &str) {
 }
 
 #[test]
+fn guided_model_picker_saves_the_selected_id_for_each_cli() {
+    for (provider, program, response, expected) in [
+        (
+            "codex",
+            "codex",
+            r#"{"models":[{"slug":"internal","visibility":"hide"},{"slug":"gpt-example","display_name":"Example","visibility":"list"}]}"#,
+            "gpt-example",
+        ),
+        (
+            "claude-code",
+            "claude",
+            r#"{"type":"control_response","response":{"request_id":"diffnib","subtype":"success","response":{"models":[{"value":"default"},{"value":"sonnet","displayName":"Sonnet","resolvedModel":"claude-sonnet-example"}]}}}"#,
+            "sonnet",
+        ),
+        (
+            "grok-build",
+            "grok",
+            "You are logged in.\nDefault model: default\n\nAvailable models:\n  * default (default)\n  - composer-example[fast=false]",
+            "composer-example[fast=false]",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        let input = sandbox.path("catalogue-input");
+        write_script(
+            &sandbox.bin.join(program),
+            &format!(
+                "cat > '{}'\ncat <<'CATALOGUE'\n{response}\nCATALOGUE\n",
+                input.display()
+            ),
+        );
+        sandbox.stage("private.txt", "never send staged text");
+        let args = ["--repo", "--via", "file", "--provider", provider];
+        let stderr = assert_ok(&setup(&sandbox, &args, "99\n1\ny\n"));
+        assert_eq!(
+            sandbox.git(&["config", "--local", "diffnib.model"]).trim(),
+            expected,
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(expected) && !stderr.contains("internal"),
+            "{stderr}"
+        );
+        let input = fs::read_to_string(input).unwrap();
+        if program == "claude" {
+            let control: serde_json::Value = serde_json::from_str(&input).unwrap();
+            assert_eq!(control["request"]["subtype"], "initialize");
+            assert!(!input.contains("never send staged text"));
+        } else {
+            assert!(input.is_empty());
+        }
+    }
+}
+
+#[test]
+fn model_picker_keeps_numbering_across_pages_and_uses_the_selected_page() {
+    let sandbox = Sandbox::new();
+    let lines = (1..=14)
+        .map(|n| format!("  - model-{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    write_script(
+        &sandbox.bin.join("grok"),
+        &format!("cat <<'END'\nAvailable models:\n{lines}\nEND\n"),
+    );
+    let stderr = assert_ok(&setup(
+        &sandbox,
+        &["--repo", "--via", "file", "--provider", "grok-build"],
+        "n\np\nn\n14\ny\n",
+    ));
+    assert!(stderr.contains("14. model-14"), "{stderr}");
+    assert_eq!(
+        sandbox.git(&["config", "--local", "diffnib.model"]).trim(),
+        "model-14"
+    );
+}
+
+#[test]
+fn model_lookup_failure_allows_manual_entry_without_printing_provider_output() {
+    let sandbox = Sandbox::new();
+    write_script(
+        &sandbox.bin.join("grok"),
+        "echo private-output\necho private-error >&2\nexit 1\n",
+    );
+    let stderr = assert_ok(&setup(
+        &sandbox,
+        &["--global", "--provider", "grok-build"],
+        "1\nmanual-model\ny\n",
+    ));
+    assert!(
+        stderr.contains("Could not list models") && !stderr.contains("private-"),
+        "{stderr}"
+    );
+    assert_eq!(
+        sandbox.git(&["config", "--global", "diffnib.model"]).trim(),
+        "manual-model"
+    );
+}
+
+#[test]
+fn setup_remembers_each_provider_and_can_return_to_its_default() {
+    let sandbox = Sandbox::new();
+    let cli = ["--repo", "--via", "file", "--provider", "claude-code"];
+    assert_ok(&setup(
+        &sandbox,
+        &[&cli[..], &["--model", "haiku", "--yes"]].concat(),
+        "",
+    ));
+    let codex = [
+        "--repo",
+        "--via",
+        "file",
+        "--provider",
+        "codex",
+        "--model",
+        "gpt-example",
+        "--yes",
+    ];
+    assert_ok(&setup(&sandbox, &codex, ""));
+    let plan = assert_ok(&setup(&sandbox, &cli, "\ny\n"));
+    assert!(plan.contains("[haiku]"), "{plan}");
+    assert_eq!(
+        sandbox.git(&["config", "--local", "diffnib.model"]).trim(),
+        "haiku"
+    );
+    assert_ok(&setup(&sandbox, &cli, "0\ny\n"));
+    assert!(
+        !sandbox
+            .git(&["config", "--local", "--name-only", "--list"])
+            .lines()
+            .any(|k| k == "diffnib.model")
+    );
+    assert_ok(&setup(&sandbox, &codex, ""));
+    let plan = assert_ok(&setup(&sandbox, &cli, "\nn\n"));
+    assert!(plan.contains("[provider default]"), "{plan}");
+}
+
+#[test]
+fn setup_skips_discovery_for_explicit_models_dry_runs_and_unattended_setup() {
+    let sandbox = Sandbox::new();
+    for (options, answers) in [
+        (&["--model", "opus"][..], "y\n"),
+        (&["--dry-run"][..], "\n"),
+        (&["--yes"][..], ""),
+    ] {
+        let args = [
+            &["--repo", "--via", "file", "--provider", "claude-code"][..],
+            options,
+        ]
+        .concat();
+        assert_ok(&setup(&sandbox, &args, answers));
+        assert!(!sandbox.provider_started(), "{options:?}");
+    }
+}
+
+#[test]
 fn guided_setup_asks_shows_the_plan_and_fills_the_next_commit() {
     let sandbox = Sandbox::new();
     // This repository; Claude Code; model; the first place offered, when there is a choice.

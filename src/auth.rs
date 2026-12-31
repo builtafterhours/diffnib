@@ -160,17 +160,40 @@ fn stored(provider: ApiProvider) -> Result<Option<String>> {
     }
 }
 
-pub fn key(provider: ApiProvider) -> Result<String> {
+pub fn available(provider: ApiProvider) -> Result<Option<String>> {
     if let Some(value) = environment(provider)? {
-        return Ok(value);
+        return Ok(Some(value));
     }
-    stored(provider)?.with_context(|| {
+    stored(provider)
+}
+
+pub fn key(provider: ApiProvider) -> Result<String> {
+    available(provider)?.with_context(|| {
         format!(
             "no API key available; run `diffnib auth login --provider {}` or set {}",
             provider.name(),
             provider.variable()
         )
     })
+}
+
+pub fn prompt(provider: ApiProvider) -> Result<String> {
+    let value = rpassword::prompt_password(format!("{} API key (hidden): ", provider.name()))
+        .context("cannot read hidden input; run in a terminal or use --stdin")?;
+    validate(&value)?;
+    Ok(value)
+}
+
+pub fn save(provider: ApiProvider, value: &str) -> Result<()> {
+    validate(value)?;
+    entry(provider)?.set_password(value).map_err(|_| {
+        anyhow::anyhow!("cannot save API key; unlock or configure your OS credential store")
+    })?;
+    eprintln!(
+        "diffnib: saved {} API key in OS credential storage",
+        provider.name()
+    );
+    Ok(())
 }
 
 pub fn run(command: AuthCommand) -> Result<()> {
@@ -189,17 +212,9 @@ pub fn run(command: AuthCommand) -> Result<()> {
                     .unwrap_or(&value)
                     .to_owned()
             } else {
-                rpassword::prompt_password(format!("{} API key (hidden): ", provider.name()))
-                    .context("cannot read hidden input; run in a terminal or use --stdin")?
+                prompt(provider)?
             };
-            validate(&value)?;
-            entry(provider)?.set_password(&value).map_err(|_| {
-                anyhow::anyhow!("cannot save API key; unlock or configure your OS credential store")
-            })?;
-            eprintln!(
-                "diffnib: saved {} API key in OS credential storage",
-                provider.name()
-            );
+            save(provider, &value)?;
             if env::var_os(provider.variable()).is_some() {
                 eprintln!(
                     "diffnib: {} is still set and overrides the saved key",

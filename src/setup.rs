@@ -1,6 +1,6 @@
 //! `diffnib setup`: asks where DiffNib should run and which provider to use, shows every change,
 //! and makes the changes only after a yes.
-use crate::{Provider, auth, git, hook, place};
+use crate::{Provider, auth, git, hook, place, provider::models};
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use hook::report;
@@ -20,6 +20,7 @@ pub struct Options {
     global: bool,
     #[arg(long, value_enum)]
     provider: Option<Provider>,
+    /// Use this model without looking up the provider's model list.
     #[arg(long)]
     model: Option<String>,
     /// How one repository runs DiffNib; by default, whichever suits its hooks.
@@ -134,26 +135,125 @@ fn choose_provider(current: Option<Provider>, asking: bool) -> Result<Provider> 
     Ok(known[choose("Which provider writes the messages?", &options, default)?].0)
 }
 
-fn choose_model(provider: Provider, current: Option<&str>) -> Result<Option<String>> {
-    let suggestion = current.or(match provider {
-        Provider::Anthropic => Some("claude-haiku-5-5"),
-        _ => None,
-    });
-    let hint = match (suggestion, provider.needs_model()) {
-        (Some(model), _) => format!(" [{model}]"),
-        (None, true) => String::new(),
-        (None, false) => " [the provider's default]".into(),
+/// A newly supplied key stays in memory until the plan is accepted.
+#[derive(Default)]
+struct Catalogue {
+    models: Vec<String>,
+    pending_key: Option<(auth::ApiProvider, String)>,
+}
+
+async fn discover(provider: Provider) -> Result<Catalogue> {
+    report(&format!(
+        "\nLooking up models for {} without sending repository data…",
+        provider.name()
+    ));
+    let mut pending_key = None;
+    let result = if let Some(api) = auth::ApiProvider::of(provider) {
+        match auth::available(api) {
+            Ok(Some(key)) => models::api(api, &key).await,
+            Ok(None) => {
+                if !confirm(
+                    "No API key found. Enter one to list models and save it if you approve setup?",
+                )? {
+                    return Ok(Catalogue::default());
+                }
+                let key = auth::prompt(api)?;
+                let result = models::api(api, &key).await;
+                if result.is_ok() {
+                    pending_key = Some((api, key));
+                } else {
+                    report("The new key will not be saved.");
+                }
+                result
+            }
+            Err(error) => {
+                report(&error.to_string());
+                return Ok(Catalogue::default());
+            }
+        }
+    } else {
+        models::cli(provider).await
     };
-    report("");
+    match result {
+        Ok(models) => Ok(Catalogue {
+            models,
+            pending_key,
+        }),
+        Err(_) => {
+            report("Could not list models. Check your login or type a model ID.");
+            Ok(Catalogue::default())
+        }
+    }
+}
+
+fn choose_model(
+    provider: Provider,
+    current: Option<&str>,
+    models: &[String],
+    inherited: Option<&str>,
+) -> Result<Option<String>> {
+    let suggestion = current.or_else(|| {
+        (matches!(provider, Provider::Anthropic) && models.is_empty()).then_some("claude-haiku-5-5")
+    });
+    let fallback = inherited
+        .map(|id| format!("global model {id}"))
+        .unwrap_or_else(|| "provider default".to_owned());
+    let default = suggestion.or_else(|| (!provider.needs_model()).then_some(fallback.as_str()));
+    let hint = default
+        .map(|id| format!(" [{}]", id.escape_debug()))
+        .unwrap_or_default();
+    let mut offset = 0;
+    const PAGE: usize = 12;
     loop {
+        let end = (offset + PAGE).min(models.len());
+        if !models.is_empty() {
+            report("\nChoose a number or type a model ID.");
+            for (i, id) in models[offset..end].iter().enumerate() {
+                let variant = if id.ends_with("[fast=false]") {
+                    " (Standard)"
+                } else if id.ends_with("[fast=true]") {
+                    " (Fast)"
+                } else {
+                    ""
+                };
+                report(&format!("  {:>2}. {id}{variant}", offset + i + 1));
+            }
+            if end < models.len() {
+                report("   n. Next page");
+            }
+            if offset > 0 {
+                report("   p. Previous page");
+            }
+        }
+        if !provider.needs_model() {
+            report(&format!("   0. Use {}", fallback.escape_debug()));
+        }
         let answer = ask(&format!("Model for {}{hint}:", provider.name()))?;
-        if !answer.is_empty() {
+        if answer.is_empty() {
+            if default.is_some() {
+                return Ok(suggestion.map(str::to_owned));
+            }
+            report(&format!("{} needs a model.", provider.name()));
+        } else if answer == "n" || answer == "p" {
+            if answer == "n" && end < models.len() {
+                offset = end;
+            } else if answer == "p" && offset > 0 {
+                offset -= PAGE;
+            } else {
+                report("No more pages in that direction.");
+            }
+        } else if answer == "0" && !provider.needs_model() {
+            return Ok(None);
+        } else if answer.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = answer.parse::<usize>()
+                && (offset + 1..=end).contains(&n)
+            {
+                return Ok(Some(models[n - 1].clone()));
+            }
+            report("That number isn't listed. Type a model ID or choose a listed number.");
+        } else {
             return Ok(Some(answer));
         }
-        if suggestion.is_some() || !provider.needs_model() {
-            return Ok(suggestion.map(str::to_owned));
-        }
-        report(&format!("{} needs a model.", provider.name()));
     }
 }
 
@@ -252,40 +352,35 @@ fn choose_scope(options: &Options) -> Result<bool> {
     Ok(choose("Where should DiffNib write commit messages?", &choices, 0)? == 1)
 }
 
-/// The settings to save, so that the chosen provider and model are what the hook will use.
-fn settings(
-    scope: &'static str,
-    provider: Provider,
-    model: Option<&str>,
-    before: Option<Provider>,
-) -> Result<Vec<Change>> {
-    let mut changes = Vec::new();
-    let value = |key| git::get(scope, key);
-    if value("diffnib.provider")?.as_deref() != Some(provider.name()) {
-        changes.push(Change::Set {
-            scope,
-            key: "diffnib.provider",
-            value: provider.name().into(),
-        });
+/// Only setup uses these preferences. Hooks and one-off generation still read diffnib.model.
+fn preference(provider: Provider) -> &'static str {
+    match provider {
+        Provider::ClaudeCode => "diffnib.claude-code.lastModel",
+        Provider::Codex => "diffnib.codex.lastModel",
+        Provider::GrokBuild => "diffnib.grok-build.lastModel",
+        Provider::Anthropic => "diffnib.anthropic.lastModel",
+        Provider::Openai => "diffnib.openai.lastModel",
+        Provider::GrokBuildApi | Provider::Cursor => "diffnib.grok-build-api.lastModel",
     }
-    match model {
-        Some(model) if value("diffnib.model")?.as_deref() != Some(model) => {
-            changes.push(Change::Set {
-                scope,
-                key: "diffnib.model",
-                value: model.into(),
+}
+
+fn settings(scope: &'static str, provider: Provider, model: Option<&str>) -> Result<Vec<Change>> {
+    let mut changes = Vec::new();
+    for (key, desired) in [
+        ("diffnib.provider", Some(provider.name())),
+        ("diffnib.model", model),
+        (preference(provider), model),
+    ] {
+        if git::get(scope, key)?.as_deref() != desired {
+            changes.push(match desired {
+                Some(value) => Change::Set {
+                    scope,
+                    key,
+                    value: value.into(),
+                },
+                None => Change::Unset { scope, key },
             });
         }
-        // Another provider's model would fail, so it does not outlive its provider.
-        None if before.map(Provider::name) != Some(provider.name())
-            && value("diffnib.model")?.is_some() =>
-        {
-            changes.push(Change::Unset {
-                scope,
-                key: "diffnib.model",
-            });
-        }
-        _ => (),
     }
     Ok(changes)
 }
@@ -310,7 +405,7 @@ fn check_key(provider: Provider, asking: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn run(options: &Options) -> Result<()> {
+pub async fn run(options: &Options) -> Result<()> {
     if options
         .model
         .as_ref()
@@ -346,11 +441,36 @@ pub fn run(options: &Options) -> Result<()> {
         Some(provider) => provider,
         None => choose_provider(before, asking)?,
     };
-    let same = before.map(Provider::name) == Some(provider.name());
-    let current = read("diffnib.model")?.filter(|model| same && !model.trim().is_empty());
+    let same = before.unwrap_or(Provider::ClaudeCode).name() == provider.name();
+    let current = if same {
+        read("diffnib.model")?
+    } else if asking {
+        git::get(scope, preference(provider))?
+    } else {
+        None
+    }
+    .filter(|model| !model.trim().is_empty());
+    let lookup = asking && !options.dry_run && options.model.is_none();
+    let catalogue = if lookup {
+        discover(provider).await?
+    } else {
+        Catalogue::default()
+    };
     let model = match &options.model {
         Some(model) => Some(model.clone()),
-        None if asking => choose_model(provider, current.as_deref())?,
+        None if asking => {
+            let inherited = if global {
+                None
+            } else {
+                git::get("global", "diffnib.model")?
+            };
+            choose_model(
+                provider,
+                current.as_deref(),
+                &catalogue.models,
+                inherited.as_deref(),
+            )?
+        }
         None => current,
     };
     if model.is_none() && provider.needs_model() {
@@ -363,13 +483,15 @@ pub fn run(options: &Options) -> Result<()> {
             value: "true".into(),
         });
     }
-    changes.extend(settings(scope, provider, model.as_deref(), before)?);
+    changes.extend(settings(scope, provider, model.as_deref())?);
 
     report("\nDiffNib will:");
     for line in place::describe(&changes)? {
         report(&format!("  - {line}"));
     }
-    if changes.is_empty() {
+    if catalogue.pending_key.is_some() {
+        report("  - save the API key in OS credential storage");
+    } else if changes.is_empty() {
         report("  - change nothing; it is already set up this way");
     }
     let place = if global {
@@ -389,13 +511,18 @@ pub fn run(options: &Options) -> Result<()> {
         report("Nothing was changed.");
         return Ok(());
     }
+    if let Some((api, key)) = catalogue.pending_key {
+        auth::save(api, &key)?;
+    }
     for change in &changes {
         change
             .apply()
             .with_context(|| format!("setup stopped at: {}", change.describe()))?;
     }
     report("\nDiffNib is set up.");
-    check_key(provider, asking)?;
+    if !lookup || catalogue.models.is_empty() {
+        check_key(provider, asking && !lookup)?;
+    }
     if changes.iter().any(
         |change| matches!(change, Change::Write { path, .. } if path.ends_with("lefthook-local.yml")),
     ) {

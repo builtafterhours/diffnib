@@ -1,6 +1,8 @@
 //! Provider adapters. Each adapter turns a prompt into message text; shared
 //! helpers below handle the transports (HTTPS JSON APIs and local CLIs).
 
+pub mod models;
+
 use crate::{
     Provider, Settings,
     auth::{self, ApiProvider},
@@ -75,7 +77,7 @@ async fn openai(settings: &Settings, prompt: &str) -> Result<String> {
 }
 
 async fn claude_code(settings: &Settings, prompt: &str) -> Result<String> {
-    let mut command = Command::new(cli_program(settings, "claude")?);
+    let mut command = Command::new(cli_program(settings.provider, "claude")?);
     command.args([
         "--print",
         "--output-format",
@@ -91,7 +93,7 @@ async fn claude_code(settings: &Settings, prompt: &str) -> Result<String> {
     if let Some(model) = &settings.model {
         command.args(["--model", model]);
     }
-    let stdout = run_cli(settings, command, prompt).await?;
+    let stdout = run_cli(settings.provider, settings.timeout, command, prompt).await?;
     let result: Value = serde_json::from_str(&stdout).context("invalid Claude Code JSON")?;
     if result["is_error"] == true || result["subtype"] != "success" {
         bail!("Claude Code did not finish successfully");
@@ -103,7 +105,7 @@ async fn claude_code(settings: &Settings, prompt: &str) -> Result<String> {
 }
 
 async fn codex(settings: &Settings, prompt: &str) -> Result<String> {
-    let mut command = Command::new(cli_program(settings, "codex")?);
+    let mut command = Command::new(cli_program(settings.provider, "codex")?);
     command.args([
         "exec",
         "--json",
@@ -121,7 +123,7 @@ async fn codex(settings: &Settings, prompt: &str) -> Result<String> {
     }
     // Read the prompt from stdin; must follow all options.
     command.arg("-");
-    let stdout = run_cli(settings, command, prompt).await?;
+    let stdout = run_cli(settings.provider, settings.timeout, command, prompt).await?;
     let mut message = None;
     let mut completed = false;
     for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
@@ -142,7 +144,7 @@ async fn codex(settings: &Settings, prompt: &str) -> Result<String> {
 }
 
 async fn grok_build(settings: &Settings, prompt: &str) -> Result<String> {
-    let mut command = Command::new(cli_program(settings, "grok")?);
+    let mut command = Command::new(cli_program(settings.provider, "grok")?);
     command.args([
         "--output-format",
         "plain",
@@ -161,7 +163,7 @@ async fn grok_build(settings: &Settings, prompt: &str) -> Result<String> {
     }
     // Without a positional prompt, single-turn mode reads stdin.
     command.arg("-p");
-    run_cli(settings, command, prompt).await
+    run_cli(settings.provider, settings.timeout, command, prompt).await
 }
 
 async fn cursor(settings: &Settings, prompt: &str, provider: ApiProvider) -> Result<String> {
@@ -174,13 +176,7 @@ async fn cursor(settings: &Settings, prompt: &str, provider: ApiProvider) -> Res
         "autoCreatePR": false
     });
     if let Some(model) = &settings.model {
-        // Bare Composer IDs can default to Fast. Preserve explicit variant choices.
-        body["model"] = match model.strip_suffix("[fast=false]") {
-            Some(id) if !id.is_empty() => {
-                json!({"id": id, "params": [{"id": "fast", "value": "false"}]})
-            }
-            _ => json!({"id": model}),
-        };
+        body["model"] = models::cloud_selection(model);
     }
     // Omit repos/env: the cloud agent gets only the diff, never repository access.
     let created = json_response(
@@ -305,13 +301,13 @@ fn content_text(content: &Value, kind: &str) -> Result<String> {
 
 /// The program to start for a provider CLI. On Windows an npm-installed CLI is a `.cmd` file, which
 /// a bare name does not find, so it is looked up here; elsewhere the bare name is used as before.
-fn cli_program(settings: &Settings, name: &str) -> Result<PathBuf> {
+fn cli_program(provider: Provider, name: &str) -> Result<PathBuf> {
     if cfg!(windows) {
         let diffnib = std::env::current_exe().ok();
         let beside = diffnib.as_deref().and_then(Path::parent);
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path: Vec<PathBuf> = std::env::split_paths(&path).collect();
-        return windows_program(settings, name, beside, &path);
+        return windows_program(provider, name, beside, &path);
     }
     Ok(name.into())
 }
@@ -319,14 +315,14 @@ fn cli_program(settings: &Settings, name: &str) -> Result<PathBuf> {
 /// The full path of the program to start on Windows, or the error for a missing CLI. A miss never
 /// falls back to the bare name: Rust would then search the relative PATH entries skipped here.
 fn windows_program(
-    settings: &Settings,
+    provider: Provider,
     name: &str,
     beside: Option<&Path>,
     path: &[PathBuf],
 ) -> Result<PathBuf> {
     find_windows_program(name, beside, path)
         .context("program not found")
-        .with_context(|| cannot_start(settings))
+        .with_context(|| cannot_start(provider))
 }
 
 /// Looks for `NAME.exe` in `beside`, DiffNib's own directory, where Rust also looks for a bare name
@@ -345,16 +341,21 @@ fn find_windows_program(name: &str, beside: Option<&Path>, path: &[PathBuf]) -> 
         .or_else(|| path.iter().find_map(|directory| find(directory, "cmd")))
 }
 
-fn cannot_start(settings: &Settings) -> String {
+fn cannot_start(provider: Provider) -> String {
     format!(
         "cannot start {}; install and authenticate its CLI first",
-        settings.provider.name()
+        provider.name()
     )
 }
 
 /// Runs a provider CLI isolated from the repository, feeds it the prompt on
 /// stdin, and returns its stdout.
-async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Result<String> {
+async fn run_cli(
+    provider: Provider,
+    duration: Duration,
+    mut command: Command,
+    prompt: &str,
+) -> Result<String> {
     // Do not expose the working tree or its agent instructions as implicit context.
     let directory = tempfile::tempdir()?;
     command
@@ -367,9 +368,9 @@ async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Res
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = command.spawn().with_context(|| cannot_start(settings))?;
+    let mut child = command.spawn().with_context(|| cannot_start(provider))?;
     let mut stdin = child.stdin.take().context("cannot open provider stdin")?;
-    let (written, output) = timeout(settings.timeout, async {
+    let (written, output) = timeout(duration, async {
         // Drain output concurrently with writing stdin to avoid pipe deadlocks.
         tokio::join!(
             async {
@@ -387,7 +388,7 @@ async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Res
     if !output.status.success() {
         bail!(
             "{} exited with {}; run the CLI directly to diagnose authentication or model access",
-            settings.provider.name(),
+            provider.name(),
             output.status
         );
     }
@@ -395,7 +396,7 @@ async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Res
     if written.is_err() {
         bail!(
             "{} did not read the whole prompt, so its output was not used",
-            settings.provider.name()
+            provider.name()
         );
     }
     String::from_utf8(output.stdout).context("CLI output is not UTF-8")
@@ -404,8 +405,8 @@ async fn run_cli(settings: &Settings, mut command: Command, prompt: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::{find_windows_program, windows_program};
-    use crate::{Provider, Settings};
-    use std::{fs, path::PathBuf, time::Duration};
+    use crate::Provider;
+    use std::{fs, path::PathBuf};
     use tempfile::TempDir;
 
     fn directory_with(files: &[&str]) -> TempDir {
@@ -514,13 +515,7 @@ mod tests {
         let relative = PathBuf::from(inside.path().file_name().expect("directory name"));
         for (provider, name) in [(Provider::ClaudeCode, "claude"), (Provider::Codex, "codex")] {
             fs::write(relative.join(format!("{name}.exe")), "").expect("create file");
-            let settings = Settings {
-                provider,
-                model: None,
-                timeout: Duration::from_secs(1),
-                max_diff_bytes: 1,
-            };
-            let error = windows_program(&settings, name, None, &[PathBuf::new(), relative.clone()])
+            let error = windows_program(provider, name, None, &[PathBuf::new(), relative.clone()])
                 .expect_err("a program in the working tree must not be started");
             assert_eq!(
                 format!("{error:#}"),

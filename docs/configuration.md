@@ -78,6 +78,34 @@ diffnib setup --global --yes --provider anthropic --model claude-haiku-5-5
 diffnib setup --repo --yes --dry-run      # Show the changes only.
 ```
 
+### Choosing a model
+
+Run `diffnib setup` again to change models. For example, `diffnib setup --repo
+--provider codex` goes straight to Codex for this repository. Pick a number,
+type a model ID, or press Enter to accept the suggestion in brackets. Use
+`n` and `p` for more pages. Where available, `0` removes the model at this
+scope. Check the displayed fallback because a global setting can still apply.
+
+| Provider | Where the list comes from |
+| --- | --- |
+| Claude Code | The installed CLI's initialisation response, including aliases such as `haiku` |
+| Codex | Visible entries from `codex debug models`, which can include bundled models |
+| Grok Build CLI | IDs reported by `grok models` |
+| Grok Build API and `cursor` | [Cloud Agents models and variants](https://docs.grok.com/build/agents-window/cloud-agent/api/endpoints#list-models), excluding variants that require Max Mode |
+| Anthropic API | [Models available to your API key](https://platform.claude.com/docs/en/api/models/list) |
+| OpenAI API | [Organisation model list](https://developers.openai.com/api/reference/resources/models/methods/list), filtering out common non-text models by name |
+
+Setup requests the list before showing the plan. It sends no diff, history or
+generation prompt. For API providers it uses the environment key or saved key.
+If neither exists you can enter one at a hidden prompt. Setup uses it immediately
+for the lookup and saves it only after a successful lookup and your approval.
+If you decline, you can still type a model ID and use `diffnib auth login` later.
+
+A listed model may still require additional access or be incompatible with the
+generation endpoint. CLI versions can differ. If a lookup fails or times out
+after eight seconds, type the model ID manually. `--model`, `--dry-run` and
+`--yes` skip discovery. Commits never request a model list.
+
 ### One Repository
 
 Setup finds what the repository uses for its hooks:
@@ -302,6 +330,11 @@ diffnib auth login --provider grok-build-api
 diffnib install --provider grok-build-api --model 'composer-2.5[fast=false]'
 ```
 
+In guided setup, the Cloud Agents list shows Standard and Fast separately when
+the provider advertises these variants. For example, choosing Standard for
+Composer 2.5 saves `composer-2.5[fast=false]`. A bare model ID leaves the
+variant up to the provider.
+
 The CLI runs `grok -p` in a temporary directory and receives the prompt on
 stdin. DiffNib passes the model string unchanged; check that your CLI version
 supports the requested variant. The API sends `fast=false` as a model parameter.
@@ -376,6 +409,7 @@ your user defaults.
 | --- | --- | --- |
 | `diffnib.provider` | `claude-code` | `claude-code`, `anthropic`, `codex`, `openai`, `grok-build`, `grok-build-api`, `cursor` |
 | `diffnib.model` | Unset | One model alias/ID appropriate for the selected provider |
+| `diffnib.<provider>.lastModel` | Unset | Last model chosen in setup at this scope. The `cursor` alias shares the `grok-build-api` preference. |
 | `diffnib.enabled` | Unset | `false` turns the hook off here; `true` also turns on the lines in a hook file you share ([guided setup](#guided-setup)) |
 | `diffnib.timeoutSeconds` | `120` | Integer from `1` to `3600` |
 | `diffnib.maxDiffBytes` | `100000` | Positive integer; byte budget for staged diff context; larger diffs are abbreviated |
@@ -389,9 +423,10 @@ your user defaults.
 | `diffnib.ticketRequired` | `false` | `true` or `false` |
 | `diffnib.ticketFormat` | `{ticket}: {subject}` | One-line format with each placeholder exactly once |
 
-There is currently **one shared model setting**, not separate per-provider model
-profiles. When changing providers, change the model at the same scope too.
-A one-off `--provider` alone still uses any saved `diffnib.model`.
+Interactive setup offers the last choice for a provider when you switch back to it.
+Generation uses the active `diffnib.model` setting. When changing providers by
+hand, change the model at the same scope too. A one-off `--provider` alone
+still uses any saved `diffnib.model`.
 
 ```sh
 # Inspect effective settings and where each value comes from.

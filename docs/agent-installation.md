@@ -169,8 +169,9 @@ normal CLI customizations are not a reliable way to select DiffNib's model.
 
 ## 4. Configure And Enable
 
-There is one `diffnib.model`, not a profile per provider. When switching providers,
-set a compatible model at the same scope. For a CLI/Cursor default, inspect and
+[Interactive setup](configuration.md#choosing-a-model) lists models and remembers
+the last choice per provider at this scope. The hook reads `diffnib.model`.
+When switching providers with flags, set a compatible model at the same scope. For a CLI/Cursor default, inspect and
 remove incompatible inherited model settings only with permission. Unsetting a
 local model exposes a global value; an empty string is invalid. Do not remove a
 global model merely to fix one repository without explaining the wider impact.

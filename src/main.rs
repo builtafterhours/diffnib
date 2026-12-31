@@ -167,7 +167,7 @@ async fn run(command: Command) -> Result<()> {
             print!("{}", generate(&Settings::load(provider, model)?).await?);
         }
         Command::Install { provider, model } => hook::install(provider, model.as_deref())?,
-        Command::Setup(options) => setup::run(&options)?,
+        Command::Setup(options) => setup::run(&options).await?,
         Command::Uninstall { global } => hook::uninstall(global)?,
         Command::Hook {
             message_file,

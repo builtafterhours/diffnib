@@ -44,6 +44,10 @@ git add .
 git commit
 ```
 
+Choose a provider, then pick a model by number or type its ID. Setup asks the
+provider for its model list without sending your changes. It remembers your
+choice for each provider. [See how model selection works](docs/configuration.md#choosing-a-model).
+
 `diffnib setup` lists every change and makes none until you say yes. It works
 beside the hooks you already have, in `.git/hooks`, a committed directory such as
 `.githooks`, Husky, pre-commit or Lefthook. See
