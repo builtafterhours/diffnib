@@ -36,6 +36,7 @@ struct Sandbox {
     provider_marker: PathBuf,
     provider_reply: PathBuf,
     provider_prompt: PathBuf,
+    provider_args: PathBuf,
     root: PathBuf,
 }
 
@@ -70,18 +71,8 @@ impl Sandbox {
         let provider_marker = root.join("provider-started");
         let provider_reply = root.join("provider-reply");
         let provider_prompt = root.join("provider-prompt");
+        let provider_args = root.join("provider-args");
         fs::write(&provider_reply, PROVIDER_JSON).expect("default provider reply");
-        // Stand-in provider: records the prompt and that it ran, then answers with the reply file,
-        // which tests replace through `provider_replies`.
-        write_script(
-            &bin.join("claude"),
-            &format!(
-                "cat > '{}'\n: > '{}'\ncat '{}'\n",
-                provider_prompt.display(),
-                provider_marker.display(),
-                provider_reply.display()
-            ),
-        );
         // Stand-in editor: keeps the buffer Git opened it with and leaves the message unchanged.
         write_script(
             &bin.join("editor"),
@@ -97,8 +88,13 @@ impl Sandbox {
             provider_marker,
             provider_reply,
             provider_prompt,
+            provider_args,
             root,
         };
+        // Stand-in provider: answers with the reply file, which tests replace through
+        // `provider_replies`.
+        let reply = format!("cat '{}'\n", sandbox.provider_reply.display());
+        sandbox.write_stand_in("claude", &reply);
         sandbox.git(&["init", "-q", "--template="]);
         sandbox.git(&["config", "user.name", "DiffNib Test"]);
         sandbox.git(&["config", "user.email", "test@example.invalid"]);
@@ -337,6 +333,21 @@ impl Sandbox {
         fs::write(&self.provider_reply, reply.to_string()).expect("write provider reply");
     }
 
+    /// Writes the stand-in for the provider CLI `name` into the bin directory. Before `reply` runs,
+    /// it stores the prompt, marks that it ran and records its arguments: one NUL-terminated record
+    /// per argument, so an empty argument (`--tools ""`) is kept and a missing one is not.
+    fn write_stand_in(&self, name: &str, reply: &str) {
+        write_script(
+            &self.bin.join(name),
+            &format!(
+                "cat > '{}'\n: > '{}'\nprintf '%s\\0' \"$@\" > '{}'\n{reply}",
+                self.provider_prompt.display(),
+                self.provider_marker.display(),
+                self.provider_args.display()
+            ),
+        );
+    }
+
     /// Replaces the stand-in provider with `body`, for tests where it must not read its input. It
     /// still records that it ran, so `provider_started` reports it.
     fn replace_provider(&self, body: &str) {
@@ -349,6 +360,13 @@ impl Sandbox {
     /// The prompt the stand-in provider was last sent.
     fn provider_prompt(&self) -> String {
         fs::read_to_string(&self.provider_prompt).expect("the provider was sent a prompt")
+    }
+
+    /// The arguments the stand-in provider was last started with, one string for each.
+    fn provider_args(&self) -> Vec<String> {
+        let recorded = fs::read_to_string(&self.provider_args)
+            .expect("the provider was started and its arguments recorded");
+        recorded.split_terminator('\0').map(str::to_owned).collect()
     }
 
     /// The JSON context at the end of the prompt, decoded. Its `staged_diff` is the text sent.
@@ -3303,4 +3321,51 @@ fn a_moved_binary_never_stops_a_commit() {
         sandbox.git(&["commit", "-q", "-m", "Mine"]);
         assert_eq!(sandbox.last_subject(), "Mine", "{via}");
     }
+}
+
+#[test]
+fn claude_code_command_gets_its_exact_arguments_with_and_without_a_model() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("change.txt", "change\n");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "--print",
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "{\"mcpServers\":{}}",
+            "--no-session-persistence",
+            "--safe-mode",
+        ]
+    );
+    sandbox.set_config("diffnib.model", "claude-example");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "--print",
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "{\"mcpServers\":{}}",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--model",
+            "claude-example",
+        ]
+    );
 }
