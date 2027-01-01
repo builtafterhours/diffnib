@@ -1,10 +1,11 @@
-//! Drives the built `diffnib` binary through real Git commits, with a stand-in
-//! `claude` provider on PATH. Each test gets its own home, Git configuration and
-//! repository, so the developer's Git setup, hooks and keyring are never touched.
+//! Drives the built `diffnib` binary through real Git commits, with stand-in provider
+//! CLIs. Each test gets its own home, Git configuration and repository, so the developer's
+//! Git setup, hooks and keyring are never touched, and its commands see only the sandbox's
+//! bin and tools directories as their PATH, never the PATH of the machine.
 #![cfg(unix)]
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     io::Write,
     os::unix::{
@@ -25,12 +26,23 @@ const SCISSORS: &str = "------------------------ >8 ------------------------";
 /// The committer identity the sandbox configures; `commit -s` writes it in its sign-off.
 const COMMITTER: &str = "DiffNib Test <test@example.invalid>";
 
-/// One throwaway world: home, Git config, stand-ins on PATH and a repository.
+/// The programs the sandbox links from the machine into its tools directory: Git, and the
+/// shell and file commands that the test scripts and hooks call. No provider CLI is among them.
+const TOOLS: [&str; 8] = [
+    "git", "sh", "cat", "cp", "dirname", "basename", "sed", "uname",
+];
+
+/// One throwaway world: home, Git config, a bin directory of stand-ins, a tools directory of
+/// links to the machine's tools, and a repository. Its PATH is those two directories only.
 struct Sandbox {
     _root: TempDir,
     home: PathBuf,
     gitconfig: PathBuf,
+    /// Stand-ins and test-written scripts. Never holds a link, so writing a script here cannot
+    /// overwrite a real program.
     bin: PathBuf,
+    /// Links to the machine's real tools, listed in `TOOLS`; nothing else.
+    tools: PathBuf,
     repo: PathBuf,
     capture: PathBuf,
     provider_marker: PathBuf,
@@ -61,9 +73,18 @@ impl Sandbox {
     fn new() -> Self {
         let root_dir = TempDir::new().expect("temporary directory");
         let root = root_dir.path().to_path_buf();
-        let (home, bin, repo) = (root.join("home"), root.join("bin"), root.join("repo"));
-        for dir in [&home, &bin, &repo] {
+        let (home, bin, tools, repo) = (
+            root.join("home"),
+            root.join("bin"),
+            root.join("tools"),
+            root.join("repo"),
+        );
+        for dir in [&home, &bin, &tools, &repo] {
             fs::create_dir_all(dir).expect("create sandbox directory");
+        }
+        // Linked before any command runs, so that PATH holds only these links.
+        for name in TOOLS {
+            symlink(real_tool(name), tools.join(name)).expect("link a tool into the sandbox");
         }
         let gitconfig = root.join("gitconfig");
         fs::write(&gitconfig, "").expect("empty global Git config");
@@ -83,6 +104,7 @@ impl Sandbox {
             home,
             gitconfig,
             bin,
+            tools,
             repo,
             capture,
             provider_marker,
@@ -103,18 +125,19 @@ impl Sandbox {
         sandbox
     }
 
-    /// A command that runs with the sandbox's home, Git config and stand-in provider.
+    /// A command that runs with the sandbox's home, Git config and its PATH.
     fn command(&self, program: impl AsRef<OsStr>) -> Command {
-        // The bin directory goes in front of the inherited PATH. Joining the entries with
-        // join_paths refuses a bin directory whose path contains a colon (from TMPDIR), which
-        // would split it into two entries: the stand-ins would then be missed and a real provider
-        // on the machine could start. The test stops here instead, before it starts anything.
-        let inherited = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(
-            std::iter::once(self.bin.clone()).chain(std::env::split_paths(&inherited)),
-        )
-        .expect("the temporary directory cannot be used in PATH: its name contains a colon");
-        self.command_with_path(program, &path)
+        self.command_with_path(program, &self.search_path())
+    }
+
+    /// The PATH of every sandbox command: the bin directory, then the tools directory. The
+    /// machine's PATH is never used, so a provider CLI installed there cannot be started, even
+    /// when a stand-in in bin exists but cannot be executed. A colon in the bin or tools path
+    /// (from TMPDIR) would split it into more than one entry, so `join_paths` refuses it and the
+    /// test stops here, before it starts anything.
+    fn search_path(&self) -> OsString {
+        std::env::join_paths([&self.bin, &self.tools])
+            .expect("the temporary directory cannot be used in PATH: its name contains a colon")
     }
 
     /// Like `command`, but with `path` as the whole PATH, for a test that must leave a provider out.
@@ -2227,30 +2250,27 @@ fn provider_that_exits_successfully_without_reading_the_prompt_fails() {
     assert!(output.stdout.is_empty(), "no message should be printed");
 }
 
-/// The real Git, found on the inherited PATH, so a test can offer Git and nothing else. The path is
-/// absolute even for a relative PATH entry, because a link to it is read from another directory.
-fn real_git() -> PathBuf {
+/// The machine's program called `name`, found on the inherited PATH. It is used only to link the
+/// program into a sandbox's tools directory. The path is absolute even for a relative PATH entry,
+/// because a link to it is read from another directory.
+fn real_tool(name: &str) -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|directory| std::path::absolute(directory.join("git")).expect("absolute path"))
+        .map(|directory| std::path::absolute(directory.join(name)).expect("absolute path"))
         .find(|candidate| {
             candidate
                 .metadata()
                 .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
         })
-        .expect("git on PATH")
+        .unwrap_or_else(|| panic!("{name} is on the PATH the sandbox links its tools from"))
 }
 
 #[test]
 fn missing_provider_cli_is_reported_with_install_advice() {
     let sandbox = Sandbox::new();
     sandbox.stage("new.txt", "new\n");
-    // PATH holds Git and no claude, so the stand-in in the sandbox's bin directory is not found.
-    let git_only = sandbox.path("git-only");
-    fs::create_dir(&git_only).expect("create Git-only directory");
-    symlink(real_git(), git_only.join("git")).expect("link Git");
-
+    // PATH is the tools directory alone, so the stand-in in bin is not found, nor is any claude.
     let output = sandbox
-        .command_with_path(DIFFNIB, git_only.as_os_str())
+        .command_with_path(DIFFNIB, sandbox.tools.as_os_str())
         .arg("generate")
         .output()
         .expect("run diffnib generate");
@@ -2509,7 +2529,7 @@ fn broken_stderr_does_not_fail_uninstall() {
 /// echoed on a line of its own, then the path relative to the current directory, with exit 0.
 /// Every other call goes to the real Git.
 fn offer_git_before_2_31(sandbox: &Sandbox) {
-    let git = real_git().display().to_string();
+    let git = real_tool("git").display().to_string();
     write_script(
         &sandbox.bin.join("git"),
         &format!(
@@ -2591,17 +2611,11 @@ fn uninstall_refuses_git_that_echoes_path_format_absolute() {
     );
 }
 
-/// Runs `diffnib setup` with `args`, typing `answers`. A diffnib installed on this computer is kept
-/// off PATH, so only one the test puts in the sandbox can be found.
+/// Runs `diffnib setup` with `args`, typing `answers`. Its PATH is the sandbox's, so a diffnib
+/// installed on this computer cannot be found.
 fn setup(sandbox: &Sandbox, args: &[&str], answers: &str) -> Output {
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(sandbox.bin.clone())
-            .chain(std::env::split_paths(&inherited).filter(|dir| !dir.join("diffnib").exists())),
-    )
-    .expect("join PATH");
     let mut child = sandbox
-        .command_with_path(DIFFNIB, &path)
+        .command(DIFFNIB)
         .arg("setup")
         .args(args)
         .stdin(Stdio::piped())
@@ -2638,13 +2652,14 @@ fn uninstall(sandbox: &Sandbox, args: &[&str]) -> String {
     )
 }
 
-/// Puts a stand-in Git first on PATH that calls itself 2.50, which has no hooks in configuration.
+/// Puts a stand-in Git in the sandbox's bin directory, ahead of the linked Git, that calls itself
+/// 2.50, which has no hooks in configuration.
 fn offer_git_before_2_54(sandbox: &Sandbox) {
     write_script(
         &sandbox.bin.join("git"),
         &format!(
             "if [ \"$1\" = version ]; then echo 'git version 2.50.1'; exit 0; fi\nexec '{}' \"$@\"\n",
-            real_git().display()
+            real_tool("git").display()
         ),
     );
 }
