@@ -3369,3 +3369,114 @@ fn claude_code_command_gets_its_exact_arguments_with_and_without_a_model() {
         ]
     );
 }
+
+/// A Codex stand-in reply: the JSON events the Codex adapter reads for a completed turn.
+const CODEX_REPLY: &str = r#"printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Generated subject"}}' '{"type":"turn.completed"}'
+"#;
+
+#[test]
+fn codex_command_gets_its_exact_arguments_with_and_without_a_model() {
+    let sandbox = Sandbox::new();
+    sandbox.write_stand_in("codex", CODEX_REPLY);
+    sandbox.set_config("diffnib.provider", "codex");
+    sandbox.stage("change.txt", "change\n");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "exec",
+            "--json",
+            "--color",
+            "never",
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "-",
+        ]
+    );
+    sandbox.set_config("diffnib.model", "codex-example");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "exec",
+            "--json",
+            "--color",
+            "never",
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--model",
+            "codex-example",
+            "-",
+        ]
+    );
+}
+
+/// A Grok Build stand-in reply: plain text, which the Grok Build adapter uses as the message.
+const GROK_REPLY: &str = "printf '%s\\n' 'Generated subject'\n";
+
+#[test]
+fn grok_build_command_gets_its_exact_arguments_with_and_without_a_model() {
+    let sandbox = Sandbox::new();
+    sandbox.write_stand_in("grok", GROK_REPLY);
+    sandbox.set_config("diffnib.provider", "grok-build");
+    sandbox.stage("change.txt", "change\n");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "--output-format",
+            "plain",
+            "--tools",
+            "",
+            "--permission-mode",
+            "dontAsk",
+            "--no-memory",
+            "--no-subagents",
+            "--disable-web-search",
+            "--max-turns",
+            "1",
+            "-p",
+        ]
+    );
+    sandbox.set_config("diffnib.model", "grok-example");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "--output-format",
+            "plain",
+            "--tools",
+            "",
+            "--permission-mode",
+            "dontAsk",
+            "--no-memory",
+            "--no-subagents",
+            "--disable-web-search",
+            "--max-turns",
+            "1",
+            "--model",
+            "grok-example",
+            "-p",
+        ]
+    );
+}
