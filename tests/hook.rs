@@ -105,16 +105,20 @@ impl Sandbox {
 
     /// A command that runs with the sandbox's home, Git config and stand-in provider.
     fn command(&self, program: impl AsRef<OsStr>) -> Command {
-        let path = format!(
-            "{}:{}",
-            self.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        // The bin directory goes in front of the inherited PATH. Joining the entries with
+        // join_paths refuses a bin directory whose path contains a colon (from TMPDIR), which
+        // would split it into two entries: the stand-ins would then be missed and a real provider
+        // on the machine could start. The test stops here instead, before it starts anything.
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(self.bin.clone()).chain(std::env::split_paths(&inherited)),
+        )
+        .expect("the temporary directory cannot be used in PATH: its name contains a colon");
         self.command_with_path(program, &path)
     }
 
     /// Like `command`, but with `path` as the whole PATH, for a test that must leave a provider out.
-    fn command_with_path(&self, program: impl AsRef<OsStr>, path: &str) -> Command {
+    fn command_with_path(&self, program: impl AsRef<OsStr>, path: &OsStr) -> Command {
         let mut command = Command::new(program);
         // Inherited Git settings (command-scope configuration, repository paths, templates) would
         // point the test at something outside the sandbox.
@@ -2246,7 +2250,7 @@ fn missing_provider_cli_is_reported_with_install_advice() {
     symlink(real_git(), git_only.join("git")).expect("link Git");
 
     let output = sandbox
-        .command_with_path(DIFFNIB, git_only.to_str().expect("UTF-8 path"))
+        .command_with_path(DIFFNIB, git_only.as_os_str())
         .arg("generate")
         .output()
         .expect("run diffnib generate");
@@ -2597,7 +2601,7 @@ fn setup(sandbox: &Sandbox, args: &[&str], answers: &str) -> Output {
     )
     .expect("join PATH");
     let mut child = sandbox
-        .command_with_path(DIFFNIB, path.to_str().expect("UTF-8 PATH"))
+        .command_with_path(DIFFNIB, &path)
         .arg("setup")
         .args(args)
         .stdin(Stdio::piped())
