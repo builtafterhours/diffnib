@@ -2048,6 +2048,19 @@ fn submodule_update_is_listed_in_the_summary_when_git_ignores_it_and_the_diff_is
     }
 }
 
+#[test]
+fn undecodable_staged_file_still_gets_a_generated_subject_on_commit() {
+    let sandbox = Sandbox::new();
+    sandbox.install();
+    sandbox.stage("latin1.txt", b"caf\xe9 au lait\n");
+
+    let buffer = sandbox.assert_committed(&[]);
+
+    assert_message_above_help(&buffer, "#");
+    assert!(sandbox.provider_started());
+    assert_eq!(sandbox.last_subject(), GENERATED);
+}
+
 /// The bytes of Git's verbose footer: from its scissors line to the end of the buffer.
 fn footer_bytes(buffer: &[u8]) -> &[u8] {
     let at = buffer
