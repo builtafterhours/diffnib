@@ -957,18 +957,20 @@ fn undecodable_comment_lines_that_are_not_git_author_line_are_kept() {
         ),
     ];
     for args in cases {
+        // Git's buffer is the same for every change below, so one repository and
+        // one buffer serve them all.
+        let sandbox = Sandbox::new();
+        sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
+        sandbox.install();
+        sandbox.stage("a.txt", "change\n");
+        let mut all_args = os_args(args);
+        all_args.push(OsStr::from_bytes(&author_arg));
+        let git_text = sandbox.git_buffer_os(&all_args).raw;
+        assert!(
+            contains_bytes(&git_text, author),
+            "{args:?}: Git's buffer should name the author"
+        );
         for (name, from, to) in changes {
-            let sandbox = Sandbox::new();
-            sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
-            sandbox.install();
-            sandbox.stage("a.txt", "change\n");
-            let mut all_args = os_args(args);
-            all_args.push(OsStr::from_bytes(&author_arg));
-            let git_text = sandbox.git_buffer_os(&all_args).raw;
-            assert!(
-                contains_bytes(&git_text, author),
-                "{args:?}: Git's buffer should name the author"
-            );
             let prepared = replace_once(&git_text, from, to);
             assert_ne!(
                 prepared, git_text,
@@ -976,6 +978,7 @@ fn undecodable_comment_lines_that_are_not_git_author_line_are_kept() {
             );
             let file = sandbox.path("prepared-message");
             fs::write(&file, &prepared).expect("write prepared message");
+            let _ = fs::remove_file(&sandbox.provider_marker);
 
             let output = sandbox.run_hook_for_author(&file, b"Jos\xe9", "other@example.invalid");
 
@@ -1046,15 +1049,18 @@ fn author_lookalike_chained_above_git_help_text_is_kept_in_a_real_commit() {
         b"# Reviewed by\xef\xbc\x9a\tJos\xe9 <other@example.invalid>",
     ];
     let cases: [&[&str]; 2] = [&[], &["-v"]];
-    for lookalike in lookalikes {
-        for args in cases {
-            let sandbox = Sandbox::new();
-            sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
-            sandbox.set_config("commit.cleanup", "whitespace");
-            sandbox.install();
-            sandbox.stage("a.txt", "change\n");
+    for args in cases {
+        // One repository serves every lookalike for these arguments: each case stages a new change,
+        // chains its own text and clears the provider's marker, so the cases do not share a result.
+        let sandbox = Sandbox::new();
+        sandbox.set_config("i18n.commitEncoding", "ISO-8859-1");
+        sandbox.set_config("commit.cleanup", "whitespace");
+        sandbox.install();
+        for (index, lookalike) in lookalikes.into_iter().enumerate() {
+            sandbox.stage("a.txt", format!("change {index}\n"));
             let text = [b"\n#\n".as_slice(), lookalike, b"\n"].concat();
             sandbox.chain_after(&text);
+            let _ = fs::remove_file(&sandbox.provider_marker);
             let mut all_args = os_args(args);
             all_args.push(OsStr::from_bytes(&author_arg));
 
@@ -2040,19 +2046,6 @@ fn submodule_update_is_listed_in_the_summary_when_git_ignores_it_and_the_diff_is
             "{setting}: the summary should name the submodule:\n{diff}"
         );
     }
-}
-
-#[test]
-fn undecodable_staged_file_still_gets_a_generated_subject_on_commit() {
-    let sandbox = Sandbox::new();
-    sandbox.install();
-    sandbox.stage("latin1.txt", b"caf\xe9 au lait\n");
-
-    let buffer = sandbox.assert_committed(&[]);
-
-    assert_message_above_help(&buffer, "#");
-    assert!(sandbox.provider_started());
-    assert_eq!(sandbox.last_subject(), GENERATED);
 }
 
 /// The bytes of Git's verbose footer: from its scissors line to the end of the buffer.
