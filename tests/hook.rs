@@ -1,10 +1,11 @@
-//! Drives the built `diffnib` binary through real Git commits, with a stand-in
-//! `claude` provider on PATH. Each test gets its own home, Git configuration and
-//! repository, so the developer's Git setup, hooks and keyring are never touched.
+//! Drives the built `diffnib` binary through real Git commits, with stand-in provider
+//! CLIs. Each test gets its own home, Git configuration and repository, so the developer's
+//! Git setup, hooks and keyring are never touched, and its commands see only the sandbox's
+//! bin and tools directories as their PATH, never the PATH of the machine.
 #![cfg(unix)]
 
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs,
     io::Write,
     os::unix::{
@@ -25,17 +26,29 @@ const SCISSORS: &str = "------------------------ >8 ------------------------";
 /// The committer identity the sandbox configures; `commit -s` writes it in its sign-off.
 const COMMITTER: &str = "DiffNib Test <test@example.invalid>";
 
-/// One throwaway world: home, Git config, stand-ins on PATH and a repository.
+/// The programs the sandbox links from the machine into its tools directory: Git, and the
+/// shell and file commands that the test scripts and hooks call. No provider CLI is among them.
+const TOOLS: [&str; 8] = [
+    "git", "sh", "cat", "cp", "dirname", "basename", "sed", "uname",
+];
+
+/// One throwaway world: home, Git config, a bin directory of stand-ins, a tools directory of
+/// links to the machine's tools, and a repository. Its PATH is those two directories only.
 struct Sandbox {
     _root: TempDir,
     home: PathBuf,
     gitconfig: PathBuf,
+    /// Stand-ins and test-written scripts. Never holds a link, so writing a script here cannot
+    /// overwrite a real program.
     bin: PathBuf,
+    /// Links to the machine's real tools, listed in `TOOLS`; nothing else.
+    tools: PathBuf,
     repo: PathBuf,
     capture: PathBuf,
     provider_marker: PathBuf,
     provider_reply: PathBuf,
     provider_prompt: PathBuf,
+    provider_args: PathBuf,
     root: PathBuf,
 }
 
@@ -60,9 +73,18 @@ impl Sandbox {
     fn new() -> Self {
         let root_dir = TempDir::new().expect("temporary directory");
         let root = root_dir.path().to_path_buf();
-        let (home, bin, repo) = (root.join("home"), root.join("bin"), root.join("repo"));
-        for dir in [&home, &bin, &repo] {
+        let (home, bin, tools, repo) = (
+            root.join("home"),
+            root.join("bin"),
+            root.join("tools"),
+            root.join("repo"),
+        );
+        for dir in [&home, &bin, &tools, &repo] {
             fs::create_dir_all(dir).expect("create sandbox directory");
+        }
+        // Linked before any command runs, so that PATH holds only these links.
+        for name in TOOLS {
+            symlink(real_tool(name), tools.join(name)).expect("link a tool into the sandbox");
         }
         let gitconfig = root.join("gitconfig");
         fs::write(&gitconfig, "").expect("empty global Git config");
@@ -70,18 +92,8 @@ impl Sandbox {
         let provider_marker = root.join("provider-started");
         let provider_reply = root.join("provider-reply");
         let provider_prompt = root.join("provider-prompt");
+        let provider_args = root.join("provider-args");
         fs::write(&provider_reply, PROVIDER_JSON).expect("default provider reply");
-        // Stand-in provider: records the prompt and that it ran, then answers with the reply file,
-        // which tests replace through `provider_replies`.
-        write_script(
-            &bin.join("claude"),
-            &format!(
-                "cat > '{}'\n: > '{}'\ncat '{}'\n",
-                provider_prompt.display(),
-                provider_marker.display(),
-                provider_reply.display()
-            ),
-        );
         // Stand-in editor: keeps the buffer Git opened it with and leaves the message unchanged.
         write_script(
             &bin.join("editor"),
@@ -92,13 +104,19 @@ impl Sandbox {
             home,
             gitconfig,
             bin,
+            tools,
             repo,
             capture,
             provider_marker,
             provider_reply,
             provider_prompt,
+            provider_args,
             root,
         };
+        // Stand-in provider: answers with the reply file, which tests replace through
+        // `provider_replies`.
+        let reply = format!("cat '{}'\n", sandbox.provider_reply.display());
+        sandbox.write_stand_in("claude", &reply);
         sandbox.git(&["init", "-q", "--template="]);
         sandbox.git(&["config", "user.name", "DiffNib Test"]);
         sandbox.git(&["config", "user.email", "test@example.invalid"]);
@@ -107,18 +125,23 @@ impl Sandbox {
         sandbox
     }
 
-    /// A command that runs with the sandbox's home, Git config and stand-in provider.
+    /// A command that runs with the sandbox's home, Git config and its PATH.
     fn command(&self, program: impl AsRef<OsStr>) -> Command {
-        let path = format!(
-            "{}:{}",
-            self.bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        self.command_with_path(program, &path)
+        self.command_with_path(program, &self.search_path())
+    }
+
+    /// The PATH of every sandbox command: the bin directory, then the tools directory. The
+    /// machine's PATH is never used, so a provider CLI installed there cannot be started, even
+    /// when a stand-in in bin exists but cannot be executed. A colon in the bin or tools path
+    /// (from TMPDIR) would split it into more than one entry, so `join_paths` refuses it and the
+    /// test stops here, before it starts anything.
+    fn search_path(&self) -> OsString {
+        std::env::join_paths([&self.bin, &self.tools])
+            .expect("the temporary directory cannot be used in PATH: its name contains a colon")
     }
 
     /// Like `command`, but with `path` as the whole PATH, for a test that must leave a provider out.
-    fn command_with_path(&self, program: impl AsRef<OsStr>, path: &str) -> Command {
+    fn command_with_path(&self, program: impl AsRef<OsStr>, path: &OsStr) -> Command {
         let mut command = Command::new(program);
         // Inherited Git settings (command-scope configuration, repository paths, templates) would
         // point the test at something outside the sandbox.
@@ -337,6 +360,21 @@ impl Sandbox {
         fs::write(&self.provider_reply, reply.to_string()).expect("write provider reply");
     }
 
+    /// Writes the stand-in for the provider CLI `name` into the bin directory. Before `reply` runs,
+    /// it stores the prompt, marks that it ran and records its arguments: one NUL-terminated record
+    /// per argument, so an empty argument (`--tools ""`) is kept and a missing one is not.
+    fn write_stand_in(&self, name: &str, reply: &str) {
+        write_script(
+            &self.bin.join(name),
+            &format!(
+                "cat > '{}'\n: > '{}'\nprintf '%s\\0' \"$@\" > '{}'\n{reply}",
+                self.provider_prompt.display(),
+                self.provider_marker.display(),
+                self.provider_args.display()
+            ),
+        );
+    }
+
     /// Replaces the stand-in provider with `body`, for tests where it must not read its input. It
     /// still records that it ran, so `provider_started` reports it.
     fn replace_provider(&self, body: &str) {
@@ -349,6 +387,13 @@ impl Sandbox {
     /// The prompt the stand-in provider was last sent.
     fn provider_prompt(&self) -> String {
         fs::read_to_string(&self.provider_prompt).expect("the provider was sent a prompt")
+    }
+
+    /// The arguments the stand-in provider was last started with, one string for each.
+    fn provider_args(&self) -> Vec<String> {
+        let recorded = fs::read_to_string(&self.provider_args)
+            .expect("the provider was started and its arguments recorded");
+        recorded.split_terminator('\0').map(str::to_owned).collect()
     }
 
     /// The JSON context at the end of the prompt, decoded. Its `staged_diff` is the text sent.
@@ -2205,30 +2250,27 @@ fn provider_that_exits_successfully_without_reading_the_prompt_fails() {
     assert!(output.stdout.is_empty(), "no message should be printed");
 }
 
-/// The real Git, found on the inherited PATH, so a test can offer Git and nothing else. The path is
-/// absolute even for a relative PATH entry, because a link to it is read from another directory.
-fn real_git() -> PathBuf {
+/// The machine's program called `name`, found on the inherited PATH. It is used only to link the
+/// program into a sandbox's tools directory. The path is absolute even for a relative PATH entry,
+/// because a link to it is read from another directory.
+fn real_tool(name: &str) -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|directory| std::path::absolute(directory.join("git")).expect("absolute path"))
+        .map(|directory| std::path::absolute(directory.join(name)).expect("absolute path"))
         .find(|candidate| {
             candidate
                 .metadata()
                 .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
         })
-        .expect("git on PATH")
+        .unwrap_or_else(|| panic!("{name} is on the PATH the sandbox links its tools from"))
 }
 
 #[test]
 fn missing_provider_cli_is_reported_with_install_advice() {
     let sandbox = Sandbox::new();
     sandbox.stage("new.txt", "new\n");
-    // PATH holds Git and no claude, so the stand-in in the sandbox's bin directory is not found.
-    let git_only = sandbox.path("git-only");
-    fs::create_dir(&git_only).expect("create Git-only directory");
-    symlink(real_git(), git_only.join("git")).expect("link Git");
-
+    // PATH is the tools directory alone, so the stand-in in bin is not found, nor is any claude.
     let output = sandbox
-        .command_with_path(DIFFNIB, git_only.to_str().expect("UTF-8 path"))
+        .command_with_path(DIFFNIB, sandbox.tools.as_os_str())
         .arg("generate")
         .output()
         .expect("run diffnib generate");
@@ -2487,7 +2529,7 @@ fn broken_stderr_does_not_fail_uninstall() {
 /// echoed on a line of its own, then the path relative to the current directory, with exit 0.
 /// Every other call goes to the real Git.
 fn offer_git_before_2_31(sandbox: &Sandbox) {
-    let git = real_git().display().to_string();
+    let git = real_tool("git").display().to_string();
     write_script(
         &sandbox.bin.join("git"),
         &format!(
@@ -2569,17 +2611,11 @@ fn uninstall_refuses_git_that_echoes_path_format_absolute() {
     );
 }
 
-/// Runs `diffnib setup` with `args`, typing `answers`. A diffnib installed on this computer is kept
-/// off PATH, so only one the test puts in the sandbox can be found.
+/// Runs `diffnib setup` with `args`, typing `answers`. Its PATH is the sandbox's, so a diffnib
+/// installed on this computer cannot be found.
 fn setup(sandbox: &Sandbox, args: &[&str], answers: &str) -> Output {
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(sandbox.bin.clone())
-            .chain(std::env::split_paths(&inherited).filter(|dir| !dir.join("diffnib").exists())),
-    )
-    .expect("join PATH");
     let mut child = sandbox
-        .command_with_path(DIFFNIB, path.to_str().expect("UTF-8 PATH"))
+        .command(DIFFNIB)
         .arg("setup")
         .args(args)
         .stdin(Stdio::piped())
@@ -2616,13 +2652,14 @@ fn uninstall(sandbox: &Sandbox, args: &[&str]) -> String {
     )
 }
 
-/// Puts a stand-in Git first on PATH that calls itself 2.50, which has no hooks in configuration.
+/// Puts a stand-in Git in the sandbox's bin directory, ahead of the linked Git, that calls itself
+/// 2.50, which has no hooks in configuration.
 fn offer_git_before_2_54(sandbox: &Sandbox) {
     write_script(
         &sandbox.bin.join("git"),
         &format!(
             "if [ \"$1\" = version ]; then echo 'git version 2.50.1'; exit 0; fi\nexec '{}' \"$@\"\n",
-            real_git().display()
+            real_tool("git").display()
         ),
     );
 }
@@ -3303,4 +3340,162 @@ fn a_moved_binary_never_stops_a_commit() {
         sandbox.git(&["commit", "-q", "-m", "Mine"]);
         assert_eq!(sandbox.last_subject(), "Mine", "{via}");
     }
+}
+
+#[test]
+fn claude_code_command_gets_its_exact_arguments_with_and_without_a_model() {
+    let sandbox = Sandbox::new();
+    sandbox.stage("change.txt", "change\n");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "--print",
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "{\"mcpServers\":{}}",
+            "--no-session-persistence",
+            "--safe-mode",
+        ]
+    );
+    sandbox.set_config("diffnib.model", "claude-example");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "--print",
+            "--output-format",
+            "json",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "{\"mcpServers\":{}}",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--model",
+            "claude-example",
+        ]
+    );
+}
+
+/// A Codex stand-in reply: the JSON events the Codex adapter reads for a completed turn.
+const CODEX_REPLY: &str = r#"printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Generated subject"}}' '{"type":"turn.completed"}'
+"#;
+
+#[test]
+fn codex_command_gets_its_exact_arguments_with_and_without_a_model() {
+    let sandbox = Sandbox::new();
+    sandbox.write_stand_in("codex", CODEX_REPLY);
+    sandbox.set_config("diffnib.provider", "codex");
+    sandbox.stage("change.txt", "change\n");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "exec",
+            "--json",
+            "--color",
+            "never",
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "-",
+        ]
+    );
+    sandbox.set_config("diffnib.model", "codex-example");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "exec",
+            "--json",
+            "--color",
+            "never",
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--model",
+            "codex-example",
+            "-",
+        ]
+    );
+}
+
+/// A Grok Build stand-in reply: plain text, which the Grok Build adapter uses as the message.
+const GROK_REPLY: &str = "printf '%s\\n' 'Generated subject'\n";
+
+#[test]
+fn grok_build_command_gets_its_exact_arguments_with_and_without_a_model() {
+    let sandbox = Sandbox::new();
+    sandbox.write_stand_in("grok", GROK_REPLY);
+    sandbox.set_config("diffnib.provider", "grok-build");
+    sandbox.stage("change.txt", "change\n");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "--output-format",
+            "plain",
+            "--tools",
+            "",
+            "--permission-mode",
+            "dontAsk",
+            "--no-memory",
+            "--no-subagents",
+            "--disable-web-search",
+            "--max-turns",
+            "1",
+            "-p",
+        ]
+    );
+    sandbox.set_config("diffnib.model", "grok-example");
+    assert_eq!(
+        printed_message(&sandbox.generate()),
+        format!("{GENERATED}\n")
+    );
+    assert_eq!(
+        sandbox.provider_args(),
+        [
+            "--output-format",
+            "plain",
+            "--tools",
+            "",
+            "--permission-mode",
+            "dontAsk",
+            "--no-memory",
+            "--no-subagents",
+            "--disable-web-search",
+            "--max-turns",
+            "1",
+            "--model",
+            "grok-example",
+            "-p",
+        ]
+    );
 }
